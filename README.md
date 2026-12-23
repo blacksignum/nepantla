@@ -1,5 +1,4 @@
-> ⚠️ Under active development.
- 
+<p align="right"><strong>⚠️ UNDER ACTIVE DEVELOPMENT</strong></p>
 
 <h1 align="center">Nepantla</h1>
 
