@@ -8,7 +8,7 @@
 
 > **⚠️ UNDER ACTIVE DEVELOPMENT**
 >
-> Currently under active development. This repository contains only a partial implementation and does not yet represent the complete project.
+> This repository contains only a partial implementation and does not yet represent the complete project.
  
 <hr>
 
