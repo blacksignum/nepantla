@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright © 2026 Goulielmos (for the Anhaven Project) -->
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.blacksignum.nepantla.config"
+    android:versionCode="1"
+    android:versionName="0.1">
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34" />
+    <application android:label="Nepantla WebView list" android:hasCode="false" />
+    <overlay android:targetPackage="android" android:isStatic="true" android:priority="1" />
+</manifest>

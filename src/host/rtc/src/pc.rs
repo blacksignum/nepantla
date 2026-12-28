@@ -1,0 +1,2320 @@
+// Copyright © 2026 Goulielmos (for the Anhaven Project)
+// SPDX-License-Identifier: GPL-3.0-only
+
+use crate::codecs::{self, Codecs};
+use crate::doc::Out;
+use crate::ice::{self, Cand, Ev, Gathering, Ice};
+use crate::net::{Answer, Net};
+use crate::sdp::{Dir, Sdp, Section, with_candidates};
+use crate::{stats, stun};
+use bytes::BytesMut;
+use rtc::data_channel::{RTCDataChannelId, RTCDataChannelInit, RTCDataChannelState};
+use rtc::media_stream::MediaStreamTrack;
+use rtc::peer_connection::certificate::RTCCertificate;
+use rtc::peer_connection::configuration::setting_engine::{SctpMaxMessageSize, SettingEngineBuilder};
+use rtc::peer_connection::configuration::{RTCConfigurationBuilder, RTCOfferOptions};
+use rtc::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
+use rtc::peer_connection::message::RTCMessage;
+use rtc::peer_connection::sdp::RTCSessionDescription;
+use rtc::peer_connection::state::{RTCIceConnectionState, RTCPeerConnectionState};
+use rtc::peer_connection::transport::{RTCSctpTransportState, RTCDtlsTransport, RTCIceCandidate, RTCIceCandidateInit, RTCIceRole};
+use rtc::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
+use rtc::rtp_transceiver::rtp_sender::{RTCRtpSender, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind};
+use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+use rtc::sansio::Protocol;
+use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
+use rtc::statistics::StatsSelector;
+use serde_json::{Map, Value, json};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_TRANSCEIVERS: usize = 256;
+const MAX_CRATE_TRANSCEIVERS: usize = 2 * MAX_TRANSCEIVERS;
+const MAX_CHANNELS: usize = 4096;
+/// Match the library's candidate limit per ICE generation.
+const MAX_REMOTE_CANDS: usize = 256;
+/// The page enforces a 16 MiB send limit. Allow some headroom for data still in transit to the engine.
+const CHANNEL_MAX: usize = 18 << 20;
+/// Limit unacknowledged SCTP data across all channels. This allows about 10 MB/s at a 100 ms round-trip time.
+const IN_SCTP: usize = 1 << 20;
+/// Estimated overhead per queued message, in bytes.
+const MESSAGE: usize = 64;
+/// Time allowed to establish or recover a candidate pair before reporting ICE failure.
+const ICE_FAILURE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Keep the current candidate pair active for this long after answering a restart offer.
+const HANDOVER: Duration = Duration::from_secs(3);
+/// Limit packet bursts and replenish one credit per pacing interval. A typical receive queue holds about 90 packets,
+/// and unreliable channels cannot recover dropped packets.
+const BURST: u32 = 64;
+const PACE: Duration = Duration::from_micros(10);
+const MAX_MESSAGE: usize = 262_144;
+
+type Creds = (String, String);
+
+pub struct Fault {
+    pub name: &'static str,
+    pub message: String,
+    pub line: Option<usize>,
+}
+
+fn fault(name: &'static str, message: impl ToString) -> Fault {
+    Fault { name, message: message.to_string(), line: None }
+}
+
+type Done = Result<Value, Fault>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sig {
+    Stable,
+    LocalOffer,
+    RemoteOffer,
+    LocalPranswer,
+    RemotePranswer,
+}
+
+impl Sig {
+    fn name(self) -> &'static str {
+        match self {
+            Sig::Stable => "stable",
+            Sig::LocalOffer => "have-local-offer",
+            Sig::RemoteOffer => "have-remote-offer",
+            Sig::LocalPranswer => "have-local-pranswer",
+            Sig::RemotePranswer => "have-remote-pranswer",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Desc {
+    kind: &'static str,
+    text: String,
+    ufrag: String,
+    /// MID and index of the media section that carries the transport.
+    mid: String,
+    index: usize,
+}
+
+impl Desc {
+    fn new(kind: &'static str, text: String, sdp: &Sdp) -> Desc {
+        let index = sdp.transport().unwrap_or(0);
+        let mid = sdp.media.get(index).and_then(Section::mid).unwrap_or("").to_owned();
+        Desc { kind, text, ufrag: sdp.ufrag().unwrap_or("").to_owned(), mid, index }
+    }
+    fn json(d: &Option<Desc>) -> Value {
+        d.as_ref().map_or(Value::Null, |d| json!({"type": d.kind, "sdp": d.text}))
+    }
+}
+
+#[derive(Default)]
+struct Side {
+    current: Option<Desc>,
+    pending: Option<Desc>,
+}
+
+impl Side {
+    fn json(&self) -> Value {
+        json!({"current": Desc::json(&self.current), "pending": Desc::json(&self.pending)})
+    }
+    fn latest(&self) -> Option<&Desc> {
+        self.pending.as_ref().or(self.current.as_ref())
+    }
+    fn each(&mut self) -> impl Iterator<Item = &mut Desc> {
+        self.current.iter_mut().chain(self.pending.iter_mut())
+    }
+}
+
+/// SDP returned to the page and the corresponding version generated by the library.
+struct Made {
+    page: String,
+    own: String,
+    creds: Creds,
+}
+
+struct Tr {
+    t: u32,
+    kind: RtpCodecKind,
+    /// Stable index in the library. Every transceiver has a sender from creation.
+    index: usize,
+    direction: Dir,
+    current: Option<Dir>,
+    mid: Option<String>,
+    /// Mark a stopping transceiver inactive in answers and reject it in the next offer.
+    stopping: bool,
+    stopped: bool,
+    /// The only common codecs are decode-only. Disable sending until the page changes direction.
+    only: bool,
+    /// A remote offer can reuse a transceiver created by addTrack.
+    add_track: bool,
+    /// Created by the remote offer that is still pending.
+    fresh: bool,
+    /// Stable track identifier for the SDP `a=msid` attribute.
+    msid: String,
+    source: Option<String>,
+    streams: Vec<String>,
+    encodings: Value,
+    preferred: Option<Value>,
+    remote: Option<(String, Vec<String>)>,
+    receiving: bool,
+}
+
+impl Tr {
+    /// Create a receive-only transceiver for a pending remote offer.
+    fn offered(t: u32, kind: RtpCodecKind, index: usize, msid: String) -> Tr {
+        Tr {
+            t,
+            kind,
+            index,
+            direction: Dir::RECVONLY,
+            current: None,
+            mid: None,
+            stopping: false,
+            stopped: false,
+            only: false,
+            add_track: false,
+            fresh: true,
+            msid,
+            source: None,
+            streams: vec![],
+            encodings: Value::Null,
+            preferred: None,
+            remote: None,
+            receiving: false,
+        }
+    }
+}
+
+struct Chan {
+    id: RTCDataChannelId,
+    /// Messages awaiting submission to SCTP still count toward bufferedAmount.
+    queue: VecDeque<(bool, BytesMut)>,
+    waiting: usize,
+    /// The library counts one byte for each empty message received over SCTP.
+    empty: u64,
+    open: bool,
+    /// The page asked to close it.
+    closing: bool,
+    negotiated: Option<u16>,
+    label: String,
+    init: RTCDataChannelInit,
+}
+
+pub struct Pc {
+    pub id: u32,
+    rtc: RTCPeerConnection,
+    pub media: crate::media::Media,
+    pub ice: Ice,
+    codecs: Codecs,
+    cert: Option<RTCCertificate>,
+    sig: Sig,
+    local: Side,
+    remote: Side,
+    trs: Vec<Tr>,
+    /// Allocate IDs across the entire document because packet headers omit the connection ID.
+    next: Rc<Cell<u32>>,
+    offer: Option<Made>,
+    answer: Option<Made>,
+    /// Keep the last offer available in case the page applies it after the cached offer becomes stale.
+    last: Option<(String, Creds)>,
+    /// Remote ICE credentials and fingerprint currently known to the library.
+    theirs: Option<[String; 3]>,
+    /// Active ICE credentials and credentials reserved for the next restart.
+    creds: Creds,
+    next_creds: Arc<Mutex<Creds>>,
+    /// Credentials for a restart offer that has yet to receive an answer.
+    offered_creds: Option<Creds>,
+    /// Hold the remote restart offer and our new credentials until handover. Applying the offer immediately would
+    /// disconnect the active pair.
+    staged: Option<(String, Creds)>,
+    /// After answering, complete the restart when the peer switches credentials or the deadline expires.
+    restarting: Option<(String, Creds, Instant)>,
+    /// Map transceiver indices to library-assigned MIDs. Expose each MID to the page only after applying a
+    /// description.
+    mids: HashMap<usize, String>,
+    next_index: usize,
+    restart_wanted: bool,
+    /// Retain sockets from the previous ICE generation until the new pair is ready.
+    old_sockets: bool,
+    pending_lookups: HashMap<u64, (String, String)>,
+    /// Deduplicate candidates by address, port and type across all SDP media sections.
+    remote_cands: HashSet<(String, u16, String)>,
+    remote_end: bool,
+    dtls_client: Option<bool>,
+    /// The side that sent the first accepted offer retains the controlling ICE role.
+    offered_first: Option<bool>,
+    chans: BTreeMap<u32, Chan>,
+    by_id: HashMap<RTCDataChannelId, u32>,
+    /// Last channel served by the round-robin scheduler.
+    last_c: u32,
+    cname: String,
+    state: RTCPeerConnectionState,
+    ice_state: RTCIceConnectionState,
+    seen_dtls: String,
+    seen_sctp: Value,
+    seen_pair: (String, String),
+    look: bool,
+    credit: u32,
+    refilled: Instant,
+    /// Last ICE and connection states reported to the page.
+    reported_ice_state: String,
+    reported_connection_state: String,
+    /// Track when the connection lost its candidate pair and whether the failure timer expired.
+    ice_disconnected_since: Option<Instant>,
+    failed: bool,
+    /// The peer has sent at least one connectivity check.
+    checked: bool,
+    /// Negotiated message size limit from the latest remote description.
+    max_message: usize,
+    /// Next deadline for the WebRTC library or ICE gathering.
+    pub wake: Option<Instant>,
+    /// Pause delivery until the page acknowledges outstanding data.
+    pub stalled: bool,
+    /// Count bytes received while delivery is paused. The library applies backpressure only after 256 messages,
+    /// regardless of size.
+    held: usize,
+}
+
+fn text(v: &Value, k: &str) -> String {
+    v[k].as_str().unwrap_or("").to_owned()
+}
+
+fn list(v: &Value) -> Vec<String> {
+    // Validate text before inserting it into a single SDP line.
+    let clean = |s: &str| !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic());
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).filter(|s| clean(s)).take(64).map(str::to_owned).collect()
+}
+
+fn alnum(n: usize) -> String {
+    const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut raw = vec![0u8; n];
+    crate::random(&mut raw);
+    raw.iter().map(|b| SET[usize::from(b & 63)] as char).collect()
+}
+
+fn fresh_creds() -> Creds {
+    (alnum(8), alnum(24))
+}
+
+fn uuid() -> String {
+    let mut b = [0u8; 16];
+    crate::random(&mut b);
+    let h: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-4{}-a{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..])
+}
+
+fn to_rtc(d: Dir) -> RTCRtpTransceiverDirection {
+    match (d.send, d.recv) {
+        (true, true) => RTCRtpTransceiverDirection::Sendrecv,
+        (true, false) => RTCRtpTransceiverDirection::Sendonly,
+        (false, true) => RTCRtpTransceiverDirection::Recvonly,
+        (false, false) => RTCRtpTransceiverDirection::Inactive,
+    }
+}
+
+fn encodings(v: &Value) -> Vec<RTCRtpEncodingParameters> {
+    let one = |v: &Value, rid: String| {
+        let mut ssrc = [0u8; 4];
+        crate::random(&mut ssrc);
+        RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                rid,
+                ssrc: Some(u32::from_ne_bytes(ssrc) | 1),
+                ..Default::default()
+            },
+            active: v["active"].as_bool().unwrap_or(true),
+            max_bitrate: v["maxBitrate"].as_u64().and_then(|b| u32::try_from(b).ok()).unwrap_or(0),
+            max_framerate: v["maxFramerate"].as_f64(),
+            scale_resolution_down_by: v["scaleResolutionDownBy"].as_f64(),
+            ..Default::default()
+        }
+    };
+    let good = |r: &str| !r.is_empty() && r.len() <= 16 && r.bytes().all(|b| b.is_ascii_alphanumeric());
+    let all = v.as_array().map_or(&[][..], Vec::as_slice);
+    if all.len() < 2 {
+        // Omit the RID for a single encoding, as browsers do.
+        return vec![one(all.first().unwrap_or(&Value::Null), String::new())];
+    }
+    all.iter().take(3).filter(|v| v["rid"].as_str().is_some_and(good)).map(|v| one(v, text(v, "rid"))).collect()
+}
+
+fn cand_text(c: &RTCIceCandidate) -> String {
+    let mut t = format!(
+        "candidate:{} {} {} {} {} {} typ {}",
+        c.foundation, c.component, c.protocol, c.priority, c.address, c.port, c.typ
+    );
+    if !c.related_address.is_empty() {
+        t += &format!(" raddr {} rport {}", c.related_address, c.related_port);
+    }
+    t
+}
+
+/// Convert the SDP type to the spelling expected by the library.
+fn desc(kind: &str, sdp: String) -> Result<RTCSessionDescription, Fault> {
+    let r = match kind {
+        "offer" => RTCSessionDescription::offer(sdp),
+        "answer" => RTCSessionDescription::answer(sdp),
+        "pranswer" => RTCSessionDescription::pranswer(sdp),
+        _ => RTCSessionDescription::rollback(None),
+    };
+    r.map_err(|e| Fault { name: "sdp-syntax-error", message: e.to_string(), line: Some(1) })
+}
+
+fn parse(sdp: &str) -> Result<Sdp, Fault> {
+    let s = Sdp::parse(sdp).map_err(|b| Fault {
+        name: "sdp-syntax-error",
+        message: format!("Failed to parse SessionDescription. {} (line {})", b.why, b.line),
+        line: Some(b.line),
+    })?;
+    let mut seen = std::collections::HashSet::new();
+    if let Some(m) = s.media.iter().filter_map(Section::mid).find(|m| m.len() > 256 || !seen.insert(*m)) {
+        return Err(fault("InvalidAccessError", format!("Failed to parse SessionDescription. Duplicate a=mid value '{m}'.")));
+    }
+    Ok(s)
+}
+
+fn number(next: &Cell<u32>) -> u32 {
+    let n = next.get().max(1_000_000);
+    next.set(n.wrapping_add(1));
+    n
+}
+
+fn connection(
+    inbox: &crate::media::Inbox,
+    codecs: &Codecs,
+    cert: Option<RTCCertificate>,
+    creds: &Creds,
+    next: &Arc<Mutex<Creds>>,
+    relay_only: bool,
+    now: Instant,
+) -> Result<RTCPeerConnection, Fault> {
+    let oops = |e: rtc::shared::error::Error| fault("OperationError", e);
+    let (media, registry) = codecs.engine(inbox).map_err(oops)?;
+    let next = next.clone();
+    let wait = |ms| Some(Duration::from_millis(if relay_only { 0 } else { ms }));
+    let settings = SettingEngineBuilder::new()
+        .with_write_ssrc_attributes_for_simulcast(true)
+        .with_sctp_max_message_size(SctpMaxMessageSize::Bounded(MAX_MESSAGE as u32))
+        .with_sctp_max_receive_buffer_size(4 << 20)
+        // The limits of Chromium. The defaults wait 1 s for a lost message and double that up to a minute.
+        .with_sctp_rto(Duration::from_millis(500), Duration::from_millis(400), Duration::from_secs(3))
+        .with_dtls_flight_interval(Duration::from_millis(400))
+        .with_dtls_maximum_retransmit_number(9)
+        .with_ice_credentials(creds.0.clone(), creds.1.clone())
+        .with_ice_restart_credentials(move || next.lock().map(|c| c.clone()).unwrap_or_default())
+        // Allow time for a network change or late remote candidates. Leave the library ready to accept late answers
+        // while Pc reports timeouts to the page.
+        .with_ice_timeouts(Some(Duration::from_secs(5)), Some(Duration::ZERO), Some(Duration::from_secs(2)))
+        .with_ice_connection_attempts(Some(Duration::from_millis(200)), Some(50))
+        .with_srflx_acceptance_min_wait(wait(100))
+        .with_prflx_acceptance_min_wait(wait(200))
+        .with_relay_acceptance_min_wait(wait(500))
+        .build();
+    RTCPeerConnectionBuilder::new()
+        .with_configuration(RTCConfigurationBuilder::new().with_certificates(cert.into_iter().collect()).build())
+        .with_media_engine(media)
+        .with_interceptor_registry(registry)
+        .with_setting_engine(settings)
+        .build(now)
+        .map_err(oops)
+}
+
+impl Pc {
+    pub fn new(
+        next: Rc<Cell<u32>>,
+        net: &Net,
+        doc: u32,
+        id: u32,
+        v: &Value,
+        cert: Option<RTCCertificate>,
+    ) -> Result<Pc, Fault> {
+        let cert = cert.or_else(|| crate::cert::make(None).map(|c| c.0));
+        let codecs = Codecs::new(&v["codecs"]);
+        let creds = fresh_creds();
+        let next_creds = Arc::new(Mutex::new(fresh_creds()));
+        let mut ice = Ice::new(doc, id);
+        ice.servers = ice::servers(&v["config"]["iceServers"]);
+        ice.relay_only = v["config"]["iceTransportPolicy"] == "relay";
+        let media = crate::media::Media::new();
+        let rtc = connection(&media.inbox, &codecs, cert.clone(), &creds, &next_creds, ice.relay_only, net.now)?;
+        Ok(Pc {
+            id,
+            rtc,
+            media,
+            ice,
+            codecs,
+            cert,
+            sig: Sig::Stable,
+            local: Side::default(),
+            remote: Side::default(),
+            trs: Vec::new(),
+            next,
+            offer: None,
+            answer: None,
+            last: None,
+            theirs: None,
+            creds,
+            next_creds,
+            offered_creds: None,
+            staged: None,
+            restarting: None,
+            mids: HashMap::new(),
+            next_index: 0,
+            restart_wanted: false,
+            old_sockets: false,
+            pending_lookups: HashMap::new(),
+            remote_cands: HashSet::new(),
+            remote_end: false,
+            dtls_client: None,
+            offered_first: None,
+            chans: BTreeMap::new(),
+            by_id: HashMap::new(),
+            last_c: 0,
+            cname: alnum(16),
+            state: RTCPeerConnectionState::New,
+            ice_state: RTCIceConnectionState::New,
+            seen_dtls: String::new(),
+            seen_sctp: Value::Null,
+            seen_pair: Default::default(),
+            look: false,
+            credit: BURST,
+            refilled: Instant::now(),
+            reported_ice_state: "new".into(),
+            reported_connection_state: "new".into(),
+            ice_disconnected_since: None,
+            failed: false,
+            max_message: MAX_MESSAGE,
+            checked: false,
+            wake: None,
+            stalled: false,
+            held: 0,
+        })
+    }
+
+    pub fn op(&mut self, net: &mut Net, op: &str, v: &Value) -> Done {
+        let t = v["t"].as_u64().unwrap_or(0) as u32;
+        let result = self.apply(net, op, v);
+        if result.is_ok() {
+            match op {
+                "setRemote" | "setLocal" if self.sig == Sig::Stable => self.media_state(),
+                "stop" => self.media.stop(t),
+                "encodings" | "track" | "needkey" | "dtmf" => self.media.change(t, v, net.now),
+                _ => (),
+            }
+        }
+        result
+    }
+
+    fn media_state(&mut self) {
+        let Some((a,b)) = self.local.current.as_ref().zip(self.remote.current.as_ref()) else { return };
+        let (Ok(a),Ok(b)) = (Sdp::parse(&a.text),Sdp::parse(&b.text)) else { return };
+        self.media.retain(|id| self.trs.iter().any(|t| t.t == id && !t.stopping && !t.stopped));
+        for t in self.trs.iter().filter(|t| !t.stopping && !t.stopped) {
+            let Some(mid) = t.mid.as_deref() else { continue };
+            let Some((i,j)) = a.find(mid).zip(b.find(mid)) else { continue };
+            let dir = a.dir(i).and(b.dir(j).reverse());
+            self.media.configure(t.t, dir, &a.media[i], &b.media[j], &t.encodings);
+        }
+    }
+
+    fn apply(&mut self, net: &mut Net, op: &str, v: &Value) -> Done {
+        let t = v["t"].as_u64().unwrap_or(0) as u32;
+        match op {
+            "needkey" | "dtmf" => self.tr(t).map(|_| json!({})),
+            "configure" => self.configure(v),
+            "createOffer" => self.create_offer(v["iceRestart"] == true).map(|m| json!({"sdp": m})),
+            "createAnswer" => self.create_answer().map(|m| json!({"sdp": m})),
+            "setLocal" => self.set_local(net, &text(v, "type"), v["sdp"].as_str().filter(|s| !s.is_empty())),
+            "setRemote" => self.set_remote(net, &text(v, "type"), v["sdp"].as_str().unwrap_or("")),
+            "addCandidate" => self.add_candidate(net, v),
+            "restartIce" => {
+                self.restart_wanted = true;
+                Ok(json!({}))
+            }
+            "addTransceiver" => self.add_transceiver(v),
+            "direction" => {
+                let d = Dir::parse(&text(v, "direction")).ok_or_else(|| fault("TypeError", "direction"))?;
+                let tr = self.tr(t)?;
+                (tr.direction, tr.only) = (d, false);
+                Ok(json!({}))
+            }
+            "stop" => {
+                let t = self.tr(t)?;
+                t.stopping = true;
+                t.receiving = false;
+                Ok(json!({}))
+            }
+            "track" => {
+                let streams = list(&v["streams"]);
+                let track = v["track"].as_str().map(str::to_owned);
+                let given = v["streams"].is_array();
+                let tr = self.tr(t)?;
+                if given {
+                    tr.streams = streams;
+                }
+                if track.is_some() && v["addTrack"] == true {
+                    tr.add_track = true;
+                }
+                tr.source = list(&json!([track])).pop();
+                if let Some(id) = tr.source.clone().filter(|_| tr.current.is_none_or(|c| !c.send)) {
+                    tr.msid = id;
+                }
+                Ok(json!({}))
+            }
+            "preferCodecs" => {
+                let i = self.tr(t)?.index;
+                self.prefer(i, &v["codecs"])?;
+                self.tr(t)?.preferred = Some(v["codecs"].clone());
+                Ok(json!({}))
+            }
+            "encodings" => self.set_encodings(t, &v["encodings"]),
+            "createChannel" => self.create_channel(v),
+            "closeChannel" => {
+                let c = v["c"].as_u64().unwrap_or(0) as u32;
+                if let Some(ch) = self.chans.get_mut(&c) {
+                    // Drain queued messages before closing the channel.
+                    ch.closing = true;
+                    let id = ch.id;
+                    if ch.queue.is_empty() {
+                        self.close_stream(id);
+                    }
+                }
+                Ok(json!({}))
+            }
+            "stats" => self.stats(net, v),
+            _ => Err(fault("NotSupportedError", format!("unknown operation {op:.40}"))),
+        }
+    }
+
+    fn prefer(&mut self, index: usize, codecs: &Value) -> Result<(), Fault> {
+        let kind = self.trs.iter().find(|t| t.index == index).map(|t| t.kind).unwrap_or_default();
+        let list = self.codecs.preferred(kind, codecs);
+        match self.rtc.rtp_transceiver(index) {
+            Some(mut r) => r.set_codec_preferences(list).map_err(|e| fault("InvalidModificationError", e)),
+            None => Ok(()),
+        }
+    }
+
+    fn tr(&mut self, t: u32) -> Result<&mut Tr, Fault> {
+        self.trs.iter_mut().find(|x| x.t == t).ok_or_else(|| fault("InvalidStateError", "no such transceiver"))
+    }
+
+    fn configure(&mut self, v: &Value) -> Done {
+        let c = &v["config"];
+        let (servers, relay_only) = (ice::servers(&c["iceServers"]), c["iceTransportPolicy"] == "relay");
+        // Apply this change at the next gathering cycle with fresh credentials (RFC 9429 section 4.1.18).
+        self.restart_wanted |= servers != self.ice.servers || relay_only != self.ice.relay_only;
+        self.ice.servers = servers;
+        self.ice.relay_only = relay_only;
+        Ok(json!({}))
+    }
+
+    fn add_transceiver(&mut self, v: &Value) -> Done {
+        let t = v["t"].as_u64().unwrap_or(0) as u32;
+        let kind = codecs::kind(&text(v, "kind")).ok_or_else(|| fault("TypeError", "kind"))?;
+        if !(1..1_000_000).contains(&t) || self.trs.iter().any(|x| x.t == t) || self.trs.len() >= MAX_TRANSCEIVERS {
+            return Err(fault("OperationError", "transceiver number"));
+        }
+        let msid = list(&json!([v["track"]])).pop().unwrap_or_else(uuid);
+        let index = self.crate_transceiver(kind, &msid, &v["encodings"])?;
+        self.trs.push(Tr {
+            t,
+            kind,
+            index,
+            direction: Dir::parse(&text(v, "direction")).unwrap_or(Dir::SENDRECV),
+            current: None,
+            mid: None,
+            stopping: false,
+            stopped: false,
+            only: false,
+            add_track: v["addTrack"] == true,
+            fresh: false,
+            source: list(&json!([v["track"]])).pop(),
+            msid,
+            streams: list(&v["streams"]),
+            encodings: v["encodings"].clone(),
+            preferred: None,
+            remote: None,
+            receiving: false,
+        });
+        Ok(json!({}))
+    }
+
+    fn media_encodings(&self, kind: RtpCodecKind, v: &Value) -> Vec<RTCRtpEncodingParameters> {
+        let mut layers = encodings(v);
+        for e in &mut layers {
+            if let Some(c) = self.codecs.of(kind).first() {
+                e.codec = c.rtp_codec.clone();
+            }
+            if kind == RtpCodecKind::Video {
+                let mut b = [0;4];
+                crate::random(&mut b);
+                e.rtp_coding_parameters.rtx = Some(rtc::rtp_transceiver::rtp_sender::RTCRtpRtxParameters {
+                    ssrc: u32::from_ne_bytes(b) & !1,
+                });
+            }
+        }
+        layers
+    }
+
+    fn crate_transceiver(&mut self, kind: RtpCodecKind, msid: &str, v: &Value) -> Result<usize, Fault> {
+        if self.next_index >= MAX_CRATE_TRANSCEIVERS {
+            return Err(fault("OperationError", "too many transceivers"));
+        }
+        let layers = self.media_encodings(kind, v);
+        let track = MediaStreamTrack::new("-".into(), msid.to_owned(), String::new(), kind, layers.clone());
+        // Create a sender even for receive-only transceivers. Adding one later would change the indices.
+        let init = RTCRtpTransceiverInit {
+            direction: RTCRtpTransceiverDirection::Sendrecv,
+            streams: vec!["-".into()],
+            send_encodings: layers,
+        };
+        let index = self.rtc.add_transceiver_from_track(track, Some(init)).map_err(|e| fault("OperationError", e))?;
+        self.next_index = index + 1;
+        if let Some(mut tr) = self.rtc.rtp_transceiver(index) {
+            tr.set_codec_preferences(vec![]).map_err(|e| fault("OperationError", e))?;
+        }
+        Ok(index)
+    }
+
+    fn set_encodings(&mut self, t: u32, v: &Value) -> Done {
+        let tr = self.tr(t)?;
+        tr.encodings = v.clone();
+        let i = tr.index;
+        let set = self.sender(i, |s| {
+            let mut p = s.get_parameters().clone();
+            for (e, v) in p.encodings.iter_mut().zip(v.as_array().into_iter().flatten()) {
+                e.active = v["active"].as_bool().unwrap_or(true);
+                e.max_bitrate = v["maxBitrate"].as_u64().and_then(|b| u32::try_from(b).ok()).unwrap_or(0);
+                e.max_framerate = v["maxFramerate"].as_f64();
+                e.scale_resolution_down_by = v["scaleResolutionDownBy"].as_f64();
+            }
+            s.set_parameters(p, None)
+        });
+        if let Some(Err(e)) = set {
+            return Err(fault("InvalidModificationError", e));
+        }
+        Ok(json!({}))
+    }
+
+    /// Apply the requested directions, restricting answers to the directions allowed by the offer.
+    fn directions(&mut self, offered: Option<&Sdp>) {
+        let before = self.remote.current.as_ref().filter(|_| self.trs.iter().any(|t| t.only)).and_then(|d| Sdp::parse(&d.text).ok());
+        for t in &mut self.trs {
+            let mut d = if t.stopping { Dir::INACTIVE } else { t.direction };
+            let section = |s: Option<&Sdp>| s.and_then(|s| Some((s.dir(s.find(t.mid.as_deref()?)?), section_codecs(&s.media[s.find(t.mid.as_deref()?)?]))));
+            let mut theirs = section(offered);
+            if let Some((o, _)) = &theirs {
+                d = d.and(o.reverse());
+            } else if t.only {
+                theirs = section(before.as_ref());
+            }
+            let theirs = theirs.map(|(_, c)| c);
+            let directed = self.codecs.directed(t.kind, t.preferred.as_ref(), theirs.as_ref(), d);
+            let Some(mut r) = self.rtc.rtp_transceiver(t.index) else { continue };
+            if let Some((list, only)) = directed {
+                t.only = only && t.direction.send;
+                d.send &= !only;
+                if let Err(e) = r.set_codec_preferences(list) {
+                    log::info!("codecs of transceiver {}: {e}", t.t);
+                }
+            }
+            r.set_direction(to_rtc(d));
+        }
+    }
+
+    fn crate_mid(&mut self, index: usize) -> Option<String> {
+        self.rtc.rtp_transceiver(index).and_then(|t| t.mid().clone())
+    }
+
+    /// Convert the library's SDP into the description exposed to the page.
+    fn publish(&self, own: &str, creds: &Creds) -> Result<(String, Sdp), Fault> {
+        let mut s = parse(own)?;
+        if s.session.attr("msid-semantic").is_none() {
+            s.session.lines.push("a=msid-semantic: WMS *".into());
+        }
+        for i in 0..s.media.len() {
+            let dir = s.dir(i);
+            let m = &mut s.media[i];
+            m.drop_attr("candidate");
+            m.drop_attr("end-of-candidates");
+            if m.rejected() {
+                if !m.lines.iter().any(|l| l.starts_with("c=")) {
+                    m.lines.insert(1, "c=IN IP4 0.0.0.0".into());
+                }
+                if m.kind() != "application" && m.own_dir().is_none() {
+                    m.lines.push("a=inactive".into());
+                }
+                continue;
+            }
+            m.drop_attr("ice-options");
+            if let Some(at) = m.lines.iter().position(|l| l.starts_with("a=ice-ufrag:")) {
+                m.drop_attr("ice-ufrag");
+                m.drop_attr("ice-pwd");
+                let new = [format!("a=ice-ufrag:{}", creds.0), format!("a=ice-pwd:{}", creds.1), "a=ice-options:trickle".into()];
+                let at = at.min(m.lines.len());
+                m.lines.splice(at..at, new);
+            }
+            let Some(t) = m.mid().and_then(|mid| self.trs.iter().find(|t| {
+                t.mid.as_deref() == Some(mid) || t.mid.is_none() && self.mids.get(&t.index).is_some_and(|m| m == mid)
+            })) else { continue };
+            // Use the page's stream IDs. The library supports only one stream and includes it even when the section
+            // sends no media.
+            let ssrcs: Vec<String> = {
+                let mut v: Vec<String> = Vec::new();
+                for n in m.attrs("ssrc").filter_map(|a| a.split(' ').next()) {
+                    if !v.iter().any(|x| x == n) {
+                        v.push(n.to_owned());
+                    }
+                }
+                v
+            };
+            let at = m.lines.iter().position(|l| l.starts_with("a=msid:") || l.starts_with("a=ssrc")).unwrap_or(m.lines.len());
+            let groups: Vec<String> = m.attrs("ssrc-group").map(|g| format!("a=ssrc-group:{g}")).collect();
+            for k in ["msid", "ssrc", "ssrc-group"] {
+                m.drop_attr(k);
+            }
+            if dir.send {
+                let first = t.streams.first().map_or("-", String::as_str);
+                let mut new: Vec<String> = t.streams.iter().map(|s| format!("a=msid:{s} {}", t.msid)).collect();
+                if new.is_empty() {
+                    new.push(format!("a=msid:- {}", t.msid));
+                }
+                new.extend(groups);
+                for n in ssrcs {
+                    new.push(format!("a=ssrc:{n} cname:{}", self.cname));
+                    new.push(format!("a=ssrc:{n} msid:{first} {}", t.msid));
+                }
+                let at = at.min(m.lines.len());
+                m.lines.splice(at..at, new);
+            }
+        }
+        let mut page = s.to_string();
+        if self.ice.ufrag() == creds.0
+            && let Some(mid) = s.transport().and_then(|i| s.media[i].mid())
+        {
+            page = with_candidates(&page, mid, &self.cand_lines(), self.ice.state == Gathering::Complete);
+        }
+        Ok((page, s))
+    }
+
+    fn cand_lines(&self) -> Vec<String> {
+        self.ice.cands.iter().map(|c| c.text.clone()).collect()
+    }
+
+    fn note_mids(&mut self) {
+        self.mids.clear();
+        for i in 0..self.trs.len() {
+            let index = self.trs[i].index;
+            if let Some(m) = self.crate_mid(index) {
+                self.mids.insert(index, m);
+            }
+        }
+    }
+
+    fn make_offer(&mut self, restart: bool) -> Result<(), Fault> {
+        let creds = match &self.local.pending {
+            _ if (restart || self.restart_wanted) && self.local.latest().is_some() => fresh_creds(),
+            // Repeat the pending restart until the peer answers it.
+            Some(p) if self.sig == Sig::LocalOffer && p.ufrag != self.creds.0 => {
+                self.offered_creds.clone().unwrap_or_else(|| self.creds.clone())
+            }
+            _ => self.restarting.as_ref().map_or(&self.creds, |r| &r.1).clone(),
+        };
+        self.offer_with(creds)
+    }
+
+    fn offer_with(&mut self, creds: Creds) -> Result<(), Fault> {
+        self.directions(None);
+        for t in self.trs.iter().filter(|t| t.stopping) {
+            // Stop the transceiver only when creating an offer. Stopping it earlier would prevent direction changes
+            // needed for an answer.
+            if let Some(mut r) = self.rtc.rtp_transceiver(t.index) {
+                r.stop().map_err(|e| fault("OperationError", e))?;
+            }
+        }
+        let own = self.rtc.create_offer(None).map_err(|e| fault("OperationError", e))?.sdp;
+        self.note_mids();
+        let (page, _) = self.publish(&own, &creds)?;
+        self.last = Some((page.clone(), creds.clone()));
+        self.offer = Some(Made { page, own, creds });
+        Ok(())
+    }
+
+    /// Regenerate the page's last offer with its original MIDs. The library normally allocates increasing IDs, so a
+    /// rollback may require forcing reuse of the lowest available IDs.
+    fn offer_again(&mut self, net: &Net, page: &str, creds: Creds) -> Result<(), Fault> {
+        let mids = |t: &str| parse(t).map(|s| s.media.iter().filter_map(Section::mid).map(str::to_owned).collect::<Vec<_>>());
+        self.offer_with(creds.clone())?;
+        if self.offer.as_ref().is_none_or(|o| mids(&o.page).ok() != mids(page).ok()) {
+            match self.theirs.clone() {
+                Some(t) => self.lowest_mids(net, &t)?,
+                None => self.renew(net)?,
+            }
+            self.offer_with(creds)?;
+        }
+        Ok(())
+    }
+
+    /// Reserve the highest MID by applying and rolling back a temporary offer with the current credentials.
+    fn lowest_mids(&mut self, net: &Net, theirs: &[String; 3]) -> Result<(), Fault> {
+        let oops = |e: rtc::shared::error::Error| fault("OperationError", e);
+        let own = self.rtc.create_offer(None).map_err(oops)?.sdp;
+        self.rtc.set_local_description(net.now, desc("offer", own)?).map_err(oops)?;
+        self.rtc.set_local_description(net.now, desc("rollback", String::new())?).map_err(oops)?;
+        self.free(|_| false);
+        let Some(c) = self.codecs.audio.first() else { return Ok(()) };
+        let (p, name) = (c.payload_type, c.rtp_codec.mime_type.rsplit('/').next().unwrap_or(""));
+        let map = format!("{name}/{}/{}", c.rtp_codec.clock_rate, c.rtp_codec.channels.max(1));
+        let [ufrag, pwd, print] = theirs;
+        let offer = format!(
+            "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF {p}\r\nc=IN IP4 0.0.0.0\r\na=mid:{}\r\n\
+             a=setup:actpass\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:{pwd}\r\na=fingerprint:{print}\r\na=rtcp-mux\r\n\
+             a=rtpmap:{p} {map}\r\na=sendrecv\r\n",
+            isize::MAX
+        );
+        self.rtc.set_remote_description(net.now, desc("offer", offer)?).map_err(oops)?;
+        let seen = self.rtc.create_offer(None);
+        self.rtc.set_remote_description(net.now, desc("rollback", String::new())?).map_err(oops)?;
+        seen.map(drop).map_err(oops)
+    }
+
+    /// Rebuild the connection from local state when no remote description has ever been applied.
+    fn renew(&mut self, net: &Net) -> Result<(), Fault> {
+        self.rtc = connection(&self.media.inbox, &self.codecs, self.cert.clone(), &self.creds, &self.next_creds, self.ice.relay_only, net.now)?;
+        self.next_index = 0;
+        for i in 0..self.trs.len() {
+            let (kind, msid, v) = (self.trs[i].kind, self.trs[i].msid.clone(), self.trs[i].encodings.clone());
+            let index = self.crate_transceiver(kind, &msid, &v)?;
+            self.trs[i].index = index;
+            if let Some(p) = self.trs[i].preferred.clone() {
+                self.prefer(index, &p)?;
+            }
+        }
+        self.by_id.clear();
+        for (c, ch) in &mut self.chans {
+            let made = self.rtc.create_data_channel(&ch.label, Some(ch.init.clone()));
+            ch.id = made.map_err(|e| fault("OperationError", e))?.id();
+            self.by_id.insert(ch.id, *c);
+        }
+        self.give_cands();
+        Ok(())
+    }
+
+    fn create_offer(&mut self, restart: bool) -> Result<String, Fault> {
+        if !matches!(self.sig, Sig::Stable | Sig::LocalOffer) {
+            return Err(fault("InvalidStateError", format!("createOffer in {}", self.sig.name())));
+        }
+        self.make_offer(restart)?;
+        Ok(self.offer.as_ref().map(|m| m.page.clone()).unwrap_or_default())
+    }
+
+    fn make_answer(&mut self) -> Result<(), Fault> {
+        let offered = self.remote.pending.as_ref().and_then(|d| Sdp::parse(&d.text).ok());
+        self.directions(offered.as_ref());
+        let own = self.rtc.create_answer(None).map_err(|e| fault("OperationError", e))?.sdp;
+        self.note_mids();
+        let creds = self.staged.as_ref().map_or(&self.creds, |s| &s.1).clone();
+        let (page, _) = self.publish(&own, &creds)?;
+        self.answer = Some(Made { page, own, creds });
+        Ok(())
+    }
+
+    fn create_answer(&mut self) -> Result<String, Fault> {
+        if !matches!(self.sig, Sig::RemoteOffer | Sig::LocalPranswer) {
+            return Err(fault("InvalidStateError", format!("createAnswer in {}", self.sig.name())));
+        }
+        self.make_answer()?;
+        Ok(self.answer.as_ref().map(|m| m.page.clone()).unwrap_or_default())
+    }
+
+    /// Compare the page's SDP with the generated description. Reject unsupported edits only if they change the
+    /// transport.
+    fn adapt(&mut self, page: &str, offer: bool) -> Result<(), Fault> {
+        let refuse = |why: &str| Err(fault("InvalidModificationError", format!("Failed to set local description: {why}")));
+        let theirs = parse(page)?;
+        for again in [true, false] {
+            let made = if offer { &self.offer } else { &self.answer };
+            let Some(made) = made else { return refuse("nothing was created") };
+            if made.page == page {
+                return Ok(());
+            }
+            let ours = parse(&made.page)?;
+            if ours.media.len() != theirs.media.len() {
+                return refuse("the number of m= sections changed");
+            }
+            let mut changed = false;
+            for i in 0..ours.media.len() {
+                let (a, b) = (&ours.media[i], &theirs.media[i]);
+                if a.mid() != b.mid() || a.kind() != b.kind() {
+                    return refuse("an m= section changed its place");
+                }
+                if a.rejected() || b.rejected() {
+                    continue;
+                }
+                for k in ["ice-ufrag", "ice-pwd", "fingerprint"] {
+                    let same = ours.attr(i, k).zip(theirs.attr(i, k)).is_some_and(|(x, y)| x.eq_ignore_ascii_case(y));
+                    if !same {
+                        return refuse(&format!("a={k} changed"));
+                    }
+                }
+                let known = self.mids.iter().find(|(_, m)| Some(m.as_str()) == a.mid());
+                let Some(t) = known.map(|(i, _)| *i) else { continue };
+                if ours.dir(i) != theirs.dir(i) {
+                    changed = true;
+                    if let Some(mut r) = self.rtc.rtp_transceiver(t) {
+                        r.set_direction(to_rtc(theirs.dir(i)));
+                    }
+                }
+                if again && a.m().skip(3).ne(b.m().skip(3)) {
+                    changed = true;
+                    let list = self.codecs.preferred(codecs::kind(a.kind()).unwrap_or_default(), &section_codecs(b));
+                    if !list.is_empty() && let Some(mut r) = self.rtc.rtp_transceiver(t) {
+                        let _ = r.set_codec_preferences(list);
+                    }
+                }
+            }
+            if !changed || !again {
+                break;
+            }
+            let own = if offer { self.rtc.create_offer(None) } else { self.rtc.create_answer(None) };
+            let own = own.map_err(|e| fault("InvalidModificationError", e))?.sdp;
+            let made = if offer { &mut self.offer } else { &mut self.answer };
+            if let Some(made) = made {
+                made.own = own;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_local(&mut self, net: &mut Net, kind: &str, sdp: Option<&str>) -> Done {
+        let wrong = |s: Sig| Err(fault("InvalidStateError", format!("Failed to set local {kind:.10} in {}", s.name())));
+        match (kind, self.sig) {
+            ("rollback", Sig::LocalOffer | Sig::LocalPranswer) => {
+                self.rollback(net)?;
+                return Ok(self.state());
+            }
+            ("offer", Sig::Stable | Sig::LocalOffer) => {
+                self.finish_restart(net);
+                let again = self.last.clone().filter(|l| self.offer.is_none() && Some(l.0.as_str()) == sdp);
+                if let Some((page, creds)) = again {
+                    self.offer_again(net, &page, creds)?;
+                    if let Some(o) = &mut self.offer {
+                        o.page = page;
+                    }
+                } else if self.offer.is_none() || sdp.is_none() && self.sig == Sig::Stable && self.stale() {
+                    self.make_offer(false)?;
+                }
+                if let Some(s) = sdp {
+                    self.adapt(s, true)?;
+                }
+                let Some(made) = self.offer.take() else { return wrong(self.sig) };
+                let page = sdp.map_or(made.page, str::to_owned);
+                let s = parse(&page)?;
+                self.rtc.set_local_description(net.now, desc("offer", made.own)?).map_err(|e| fault("OperationError", e))?;
+                for t in &mut self.trs {
+                    if let Some(m) = self.mids.get(&t.index).filter(|m| s.find(m).is_some()) {
+                        t.mid = Some(m.clone());
+                    }
+                }
+                if made.creds.0 != self.creds.0 {
+                    self.restart_wanted = false;
+                    self.offered_creds = Some(made.creds);
+                }
+                self.local.pending = Some(Desc::new("offer", page, &s));
+                self.sig = Sig::LocalOffer;
+            }
+            ("answer" | "pranswer", Sig::RemoteOffer | Sig::LocalPranswer) => {
+                if self.answer.is_none() {
+                    self.make_answer()?;
+                }
+                if let Some(s) = sdp {
+                    self.adapt(s, false)?;
+                }
+                let Some(made) = self.answer.take() else { return wrong(self.sig) };
+                let page = sdp.map_or(made.page, str::to_owned);
+                let s = parse(&page)?;
+                self.rtc.set_local_description(net.now, desc(kind, made.own)?).map_err(|e| fault("OperationError", e))?;
+                self.answered(&s, true);
+                if kind == "answer" {
+                    self.role(s.attr(s.transport().unwrap_or(0), "setup") == Some("active"), false);
+                    self.local.current = Some(Desc::new("answer", page, &s));
+                    self.settle();
+                    if let Some((offer, creds)) = self.staged.take() {
+                        self.restart_wanted = false;
+                        self.restarting = Some((offer, creds, net.now + HANDOVER));
+                        if !self.connected() {
+                            self.finish_restart(net);
+                        }
+                    }
+                } else {
+                    self.local.pending = Some(Desc::new("pranswer", page, &s));
+                    self.sig = Sig::LocalPranswer;
+                }
+            }
+            ("offer" | "answer" | "pranswer" | "rollback", s) => return wrong(s),
+            _ => return Err(fault("TypeError", "type")),
+        }
+        self.gather(net);
+        self.look = true;
+        Ok(self.state())
+    }
+
+    /// Something was added since the last createOffer.
+    fn stale(&self) -> bool {
+        self.trs.iter().any(|t| !self.mids.contains_key(&t.index)) || self.offer.is_none()
+    }
+
+    fn gather(&mut self, net: &mut Net) {
+        let Some(d) = self.local.latest().filter(|d| !d.ufrag.is_empty()) else { return };
+        if self.ice.state == Gathering::New || self.ice.ufrag() != d.ufrag {
+            self.old_sockets = self.ice.state != Gathering::New;
+            let ufrag = d.ufrag.clone();
+            let stable = self.local.current.as_ref().map(|d| d.ufrag.as_str());
+            self.ice.start(net, &ufrag, stable);
+        }
+    }
+
+    /// Commit the pending descriptions when negotiation completes.
+    fn settle(&mut self) {
+        if self.sig == Sig::LocalOffer || self.sig == Sig::RemotePranswer {
+            self.local.current = self.local.pending.take();
+        } else {
+            self.remote.current = self.remote.pending.take();
+        }
+        self.local.pending = None;
+        self.remote.pending = None;
+        self.sig = Sig::Stable;
+        self.offered_creds = None;
+        self.offer = None;
+        self.answer = None;
+        self.last = None;
+        for t in &mut self.trs {
+            t.fresh = false;
+            t.stopped |= t.stopping && t.mid.is_none();
+        }
+    }
+
+    fn role(&mut self, client: bool, offered: bool) {
+        self.dtls_client.get_or_insert(client);
+        self.offered_first.get_or_insert(offered);
+    }
+
+    /// Compute negotiated directions. `ours` indicates whether we generated the answer.
+    fn answered(&mut self, s: &Sdp, ours: bool) {
+        for t in &mut self.trs {
+            let Some(i) = t.mid.as_deref().and_then(|m| s.find(m)) else { continue };
+            if s.media[i].rejected() {
+                t.stopped = true;
+                t.current = None;
+                t.receiving = false;
+                continue;
+            }
+            t.current = Some(if ours { s.dir(i) } else { s.dir(i).reverse() });
+        }
+    }
+
+    /// Extract incoming track information from the remote description.
+    fn remote_tracks(&mut self, s: &Sdp) {
+        for t in &mut self.trs {
+            let Some(i) = t.mid.as_deref().and_then(|m| s.find(m)) else {
+                t.receiving = false;
+                continue;
+            };
+            let (streams, track) = s.media[i].msid();
+            let old = t.remote.take().map(|r| r.0);
+            t.remote = Some((track.or(old).unwrap_or_else(uuid), streams));
+            t.receiving = s.dir(i).send && !s.media[i].rejected() && !t.stopped;
+        }
+    }
+
+    fn rollback(&mut self, net: &mut Net) -> Result<(), Fault> {
+        let remote = matches!(self.sig, Sig::RemoteOffer | Sig::LocalPranswer);
+        if self.sig == Sig::LocalPranswer {
+            return Err(fault("InvalidStateError", "a provisional answer is not undone"));
+        }
+        let back = desc("rollback", String::new())?;
+        let r = if remote {
+            self.rtc.set_remote_description(net.now, back)
+        } else {
+            self.rtc.set_local_description(net.now, back)
+        };
+        r.map_err(|e| fault("OperationError", e))?;
+        if !remote {
+            self.ice.rollback(net, self.local.current.as_ref().map(|d| d.ufrag.as_str()));
+        }
+        self.local.pending = None;
+        self.remote.pending = None;
+        self.offer = None;
+        self.answer = None;
+        self.staged = None;
+        self.sig = Sig::Stable;
+        if self.offered_creds.take().is_some() {
+            self.restart_wanted = true;
+        }
+        let trs = std::mem::take(&mut self.trs);
+        for mut t in trs {
+            if self.crate_mid(t.index).is_none() {
+                t.mid = None;
+            }
+            if t.fresh && !t.add_track {
+                // The library retains transceivers with senders. Stop this one to exclude it from future offers.
+                if let Some(mut r) = self.rtc.rtp_transceiver(t.index) {
+                    let _ = r.stop();
+                }
+                continue;
+            }
+            t.fresh = false;
+            // Rolling back an offer cannot undo a stop request.
+            t.stopping |= std::mem::take(&mut t.stopped);
+            self.trs.push(t);
+        }
+        self.note_mids();
+        let now = self.remote.current.as_ref().and_then(|d| Sdp::parse(&d.text).ok()).unwrap_or_default();
+        self.remote_tracks(&now);
+        Ok(())
+    }
+
+    fn set_remote(&mut self, net: &mut Net, kind: &str, sdp: &str) -> Done {
+        let wrong = |s: Sig| Err(fault("InvalidStateError", format!("Failed to set remote {kind:.10} in {}", s.name())));
+        match (kind, self.sig) {
+            ("rollback", Sig::RemoteOffer | Sig::RemotePranswer) => {
+                if self.sig == Sig::RemotePranswer {
+                    return wrong(self.sig);
+                }
+                self.rollback(net)?;
+                return Ok(self.state());
+            }
+            ("offer", Sig::Stable | Sig::LocalOffer | Sig::RemoteOffer) => self.remote_offer(net, sdp)?,
+            ("answer" | "pranswer", Sig::LocalOffer | Sig::RemotePranswer) => self.remote_answer(net, kind, sdp)?,
+            ("offer" | "answer" | "pranswer" | "rollback", s) => return wrong(s),
+            _ => return Err(fault("TypeError", "type")),
+        }
+        self.look = true;
+        Ok(self.state())
+    }
+
+    /// Validate the remote description and prepare it for the library. Assign each section a MID and submit
+    /// candidates separately.
+    fn incoming(&self, sdp: &str, offer: bool) -> Result<(Sdp, Sdp), Fault> {
+        let mut s = parse(sdp)?;
+        let bad = |m: String| Err(fault("InvalidAccessError", format!("Failed to set remote description: {m}")));
+        if !offer {
+            let ours = self.local.pending.as_ref().map(|d| parse(&d.text)).transpose()?.unwrap_or_default();
+            if ours.media.len() != s.media.len() {
+                return bad("The order of m-lines in answer doesn't match order in offer. Rejecting answer.".into());
+            }
+            for (a, b) in ours.media.iter().zip(&mut s.media) {
+                if b.mid().is_none() && let Some(m) = a.mid() {
+                    b.lines.push(format!("a=mid:{m}"));
+                }
+                if a.mid() != b.mid() || a.kind() != b.kind() {
+                    return bad("The order of m-lines in answer doesn't match order in offer. Rejecting answer.".into());
+                }
+            }
+        } else {
+            for i in 0..s.media.len() {
+                if s.media[i].mid().is_none() {
+                    let mut n = i;
+                    while s.find(&n.to_string()).is_some() {
+                        n += 1;
+                    }
+                    s.media[i].lines.push(format!("a=mid:{n}"));
+                }
+            }
+            let current = |side: &Side| side.current.as_ref().map(|d| parse(&d.text)).transpose();
+            let (local, remote) = (current(&self.local)?, current(&self.remote)?);
+            let previous = [local.as_ref(), remote.as_ref()];
+            let count = previous.iter().flatten().map(|s| s.media.len()).max().unwrap_or(0);
+            for i in 0..count {
+                let old = previous.map(|side| side.and_then(|s| s.media.get(i)));
+                if s.media.get(i).is_none_or(|m| {
+                    !old.iter().flatten().any(|x| x.rejected())
+                        && old.iter().flatten().any(|x| x.mid().is_some() && x.mid() != m.mid())
+                }) {
+                    return bad("The order of m-lines in subsequent offer doesn't match order from previous offer/answer.".into());
+                }
+            }
+        }
+        for i in 0..s.media.len() {
+            let m = &s.media[i];
+            if m.rejected() {
+                continue;
+            }
+            if s.attr(i, "ice-ufrag").is_none_or(str::is_empty) || s.attr(i, "ice-pwd").is_none_or(str::is_empty) {
+                return bad(format!("Called with SDP without ice-ufrag and ice-pwd (section {i})."));
+            }
+            if s.attr(i, "fingerprint").is_none() {
+                return bad(format!("Called with SDP without DTLS fingerprint (section {i})."));
+            }
+            if !matches!(m.kind(), "audio" | "video" | "application") {
+                return bad(format!("m={} is not supported", m.kind()));
+            }
+        }
+        let mut own = s.clone();
+        for m in &mut own.media {
+            if m.kind() == "application" {
+                // Enforce the negotiated size limit before handing messages to the library, which caches the first
+                // limit it receives.
+                m.drop_attr("max-message-size");
+                m.lines.push(format!("a=max-message-size:{MAX_MESSAGE}"));
+            }
+            for k in ["candidate", "end-of-candidates", "remote-candidates"] {
+                m.drop_attr(k);
+            }
+        }
+        Ok((s, own))
+    }
+
+    /// Complete the restart by applying the original remote credentials and letting the library generate its answer.
+    fn finish_restart(&mut self, net: &mut Net) {
+        let Some((offer, creds, _)) = self.restarting.take() else { return };
+        if let Ok(mut n) = self.next_creds.lock() {
+            n.clone_from(&creds);
+        }
+        let r = desc("offer", offer).and_then(|d| {
+            let oops = |e: rtc::shared::error::Error| fault("OperationError", e);
+            self.rtc.set_remote_description(net.now, d).map_err(oops)?;
+            for t in &self.trs {
+                if let Some(mut r) = self.rtc.rtp_transceiver(t.index) {
+                    r.set_direction(to_rtc(t.current.unwrap_or(Dir::INACTIVE)));
+                }
+            }
+            let own = self.rtc.create_answer(None).map_err(oops)?.sdp;
+            self.rtc.set_local_description(net.now, desc("answer", own)?).map_err(oops)
+        });
+        if let Some(d) = self.remote.current.as_ref().and_then(|d| Sdp::parse(&d.text).ok()) {
+            self.note_theirs(&d);
+        }
+        if let Err(f) = r {
+            log::warn!("restart: {}", f.message);
+        }
+        self.creds = creds;
+        self.give_cands();
+        self.remote_cands.clear();
+        if let Some(d) = self.remote.current.as_ref().and_then(|d| Sdp::parse(&d.text).ok()) {
+            self.take_candidates(net, &d);
+        }
+        self.look = true;
+    }
+
+    /// Restore candidates gathered while the library used the previous credentials.
+    fn give_cands(&mut self) {
+        for c in self.ice.cands.clone() {
+            self.local_cand(&c);
+        }
+        if self.ice.state == Gathering::Complete && self.ice.ufrag() == self.creds.0 {
+            let _ = self.rtc.add_local_candidate(RTCIceCandidateInit::default());
+        }
+    }
+
+    /// The library matches unassociated transceivers by direction. Mark ineligible ones inactive to exclude them.
+    fn free(&mut self, may: impl Fn(&Tr) -> bool) {
+        for t in &self.trs {
+            if let Some(mut r) = self.rtc.rtp_transceiver(t.index)
+                && r.mid().is_none()
+            {
+                r.set_direction(to_rtc(if may(t) { Dir::SENDRECV } else { Dir::INACTIVE }));
+            }
+        }
+    }
+
+    fn remote_offer(&mut self, net: &mut Net, sdp: &str) -> Result<(), Fault> {
+        let (s, mut own) = self.incoming(sdp, true)?;
+        let known = self.remote.current.as_ref().and_then(|d| Sdp::parse(&d.text).ok()).unwrap_or_default();
+        let before_mids: Vec<String> = known.media.iter().filter_map(Section::mid).map(str::to_owned).collect();
+        let kept = |t: &&Tr| !t.fresh || t.add_track;
+        let active = self.trs.iter().filter(kept).count();
+        let mut free: Vec<_> = self.trs.iter().filter(|t| {
+            t.add_track && !t.stopping && !t.stopped && t.mid.is_none()
+        }).map(|t| t.kind).collect();
+        let (mut slots, mut new) = (0, 0);
+        for (i, m) in own.media.iter().enumerate() {
+            let Some(kind) = codecs::kind(m.kind()) else { continue };
+            if self.trs.iter().filter(kept).any(|t| t.current.is_some() && t.mid.as_deref() == m.mid()) {
+                continue;
+            }
+            if m.rejected() {
+                slots += usize::from(!before_mids.iter().any(|b| Some(b.as_str()) == m.mid()));
+            } else if own.dir(i).recv && let Some(at) = free.iter().position(|k| *k == kind) {
+                free.swap_remove(at);
+            } else {
+                new += 1;
+            }
+        }
+        if active + new + slots > MAX_TRANSCEIVERS || self.next_index + new > MAX_CRATE_TRANSCEIVERS {
+            return Err(fault("OperationError", "too many transceivers"));
+        }
+        self.finish_restart(net);
+        if self.sig != Sig::Stable {
+            self.rollback(net)?;
+        }
+        // createOffer assigns MIDs before the offer is applied. Avoid matching an unused local offer against the
+        // remote offer.
+        if self.trs.iter().any(|t| t.mid.is_none() && self.mids.contains_key(&t.index)) {
+            let own = self.rtc.create_offer(None).map_err(|e| fault("OperationError", e))?.sdp;
+            let used = self.rtc.set_local_description(net.now, desc("offer", own)?);
+            used.map_err(|e| fault("OperationError", e))?;
+            let back = self.rtc.set_local_description(net.now, desc("rollback", String::new())?);
+            back.map_err(|e| fault("OperationError", e))?;
+        }
+        self.offer = None;
+        // Only transceivers created by addTrack can be reused for a remote offer (RFC 9429 section 5.10).
+        self.directions(None);
+        self.free(|t| t.add_track && !t.stopping);
+        for i in 0..own.media.len() {
+            // Creating a recvonly transceiver here would permanently omit its receiver. Restrict the direction in
+            // the answer instead.
+            if own.dir(i) == Dir::RECVONLY && own.media[i].kind() != "application" {
+                let mid = own.media[i].mid().map(str::to_owned);
+                if !self.trs.iter().any(|t| t.mid == mid) {
+                    own.media[i].set_dir(Dir::SENDRECV);
+                }
+            }
+        }
+        let before = self.remote.current.as_ref().filter(|d| Some(d.ufrag.as_str()) != s.ufrag() && !d.ufrag.is_empty());
+        let before = before.and_then(|d| Sdp::parse(&d.text).ok());
+        let staged = before.as_ref().map(|_| (own.to_string(), fresh_creds()));
+        if let Some(b) = before
+            && let Some(i) = b.transport()
+        {
+            for k in ["ice-ufrag", "ice-pwd"] {
+                let line = format!("a={k}:{}", b.attr(i, k).unwrap_or(""));
+                own.session.drop_attr(k);
+                for m in own.media.iter_mut().filter(|m| !m.rejected()) {
+                    m.drop_attr(k);
+                    m.lines.push(line.clone());
+                }
+            }
+        }
+        let r = self.rtc.set_remote_description(net.now, desc("offer", own.to_string())?);
+        if let Err(e) = r {
+            // Roll back any partial changes from the failed offer.
+            let _ = self.rtc.set_remote_description(net.now, desc("rollback", String::new())?);
+            self.directions(None);
+            return Err(fault("InvalidAccessError", format!("Failed to set remote offer: {e}")));
+        }
+        self.note_theirs(&own);
+        self.staged = staged;
+        self.remote_end = false;
+        let mut next = self.next_index;
+        while next < self.next_index + crate::MAX_SECTIONS && self.crate_mid(next).is_some() {
+            next += 1;
+        }
+        let first = std::mem::replace(&mut self.next_index, next);
+        for index in first..next {
+            let Some(mid) = self.crate_mid(index) else { continue };
+            let kind = s.find(&mid).and_then(|i| codecs::kind(s.media[i].kind())).unwrap_or_default();
+            let msid = uuid();
+            let mut layers = self.media_encodings(kind, &Value::Null);
+            if let Some(i) = s.find(&mid) {
+                let caps = self.codecs.preferred(kind, &section_codecs(&s.media[i]));
+                for layer in &mut layers {
+                    layer.codec = caps.first().map(|c| c.rtp_codec.clone()).unwrap_or_default();
+                }
+            }
+            let track = MediaStreamTrack::new("-".into(), msid.clone(), String::new(), kind, layers);
+            // It takes the first transceiver of this kind without a sender, and all others have one.
+            let got = self.rtc.add_track(track).map_err(|e| fault("OperationError", e))?;
+            if usize::from(got) != index {
+                return Err(fault("OperationError", "transceivers out of order"));
+            }
+            self.trs.push(Tr::offered(number(&self.next), kind, index, msid));
+        }
+        self.note_mids();
+        for t in self.trs.iter_mut().filter(|t| !t.stopped) {
+            t.mid = self.mids.get(&t.index).cloned();
+        }
+        for m in s.media.iter().filter(|m| m.rejected()) {
+            let Some((mid, kind)) = m.mid().zip(codecs::kind(m.kind())) else { continue };
+            let t = if let Some(t) = self.trs.iter_mut().find(|t| t.mid.as_deref() == Some(mid)) {
+                t
+            } else if self.trs.len() < MAX_TRANSCEIVERS && before_mids.iter().all(|b| b != mid) {
+                // Expose the rejected section to the page until negotiation completes, even though it has no library
+                // transceiver.
+                self.trs.push(Tr::offered(number(&self.next), kind, usize::MAX, uuid()));
+                let Some(t) = self.trs.last_mut() else { continue };
+                t.mid = Some(mid.to_owned());
+                t
+            } else {
+                continue;
+            };
+            t.stopped = true;
+            t.current = None;
+        }
+        self.directions(None);
+        self.remote_tracks(&s);
+        self.remote.pending = Some(Desc::new("offer", sdp.to_owned(), &s));
+        self.sig = Sig::RemoteOffer;
+        self.take_candidates(net, &s);
+        Ok(())
+    }
+
+    fn remote_answer(&mut self, net: &mut Net, kind: &str, sdp: &str) -> Result<(), Fault> {
+        let (s, own) = self.incoming(sdp, false)?;
+        if let Some(c) = self.offered_creds.take() {
+            self.restart(net, c);
+        }
+        let r = self.rtc.set_remote_description(net.now, desc(kind, own.to_string())?);
+        r.map_err(|e| fault("InvalidAccessError", format!("Failed to set remote {kind}: {e}")))?;
+        self.note_theirs(&own);
+        self.answered(&s, false);
+        self.remote_tracks(&s);
+        let old = self.remote.latest().map(|d| d.ufrag.clone());
+        if old.is_some_and(|o| Some(o.as_str()) != s.ufrag()) {
+            self.remote_cands.clear();
+            self.remote_end = false;
+        }
+        let kind = if kind == "answer" { "answer" } else { "pranswer" };
+        let d = Desc::new(kind, sdp.to_owned(), &s);
+        if kind == "answer" {
+            self.role(s.attr(s.transport().unwrap_or(0), "setup") == Some("passive"), true);
+            self.settle();
+            self.remote.current = Some(d);
+        } else {
+            self.remote.pending = Some(d);
+            self.sig = Sig::RemotePranswer;
+        }
+        self.take_candidates(net, &s);
+        Ok(())
+    }
+
+    /// Switch away from the current session only after the peer accepts our ICE restart.
+    fn restart(&mut self, net: &mut Net, c: Creds) {
+        if let Ok(mut n) = self.next_creds.lock() {
+            n.clone_from(&c);
+        }
+        if let Err(e) = self.rtc.create_offer(Some(RTCOfferOptions { ice_restart: true })) {
+            log::warn!("restart: {e}");
+            return;
+        }
+        // The crate applies a staged restart before it looks at the description, which here is meant to be refused.
+        let nothing = "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n".to_owned();
+        if let Ok(d) = desc("pranswer", nothing) {
+            let _ = self.rtc.set_local_description(net.now, d);
+        }
+        self.creds = c;
+        self.give_cands();
+    }
+
+    fn local_cand(&mut self, c: &Cand) {
+        if self.ice.ufrag() == self.creds.0 {
+            let init = RTCIceCandidateInit { candidate: c.text.clone(), url: c.url.clone(), ..Default::default() };
+            if let Err(e) = self.rtc.add_local_candidate(init) {
+                log::warn!("local candidate: {e}");
+            }
+        }
+    }
+
+    fn note_theirs(&mut self, own: &Sdp) {
+        if let Some(i) = own.transport() {
+            self.theirs = Some(["ice-ufrag", "ice-pwd", "fingerprint"].map(|k| own.attr(i, k).unwrap_or("").to_owned()));
+        }
+    }
+
+    /// Read candidates and message size limits from the applied remote description.
+    fn take_candidates(&mut self, net: &mut Net, s: &Sdp) {
+        if let Some(m) = s.media.iter().find(|m| m.kind() == "application" && !m.rejected()) {
+            // RFC 8841 section 6.1 specifies a default of 64 KiB. Zero means unlimited.
+            let theirs = m.attr("max-message-size").map_or(Some(65536), |v| v.trim().parse::<usize>().ok()).unwrap_or(65536);
+            self.max_message = if theirs == 0 { MAX_MESSAGE } else { theirs.min(MAX_MESSAGE) };
+        }
+        for m in &s.media {
+            if !m.rejected() && m.attr("ice-ufrag").is_none_or(|u| Some(u) == s.ufrag()) {
+                for c in m.attrs("candidate") {
+                    let _ = self.remote_cand(net, c);
+                }
+                self.remote_end |= m.attr("end-of-candidates").is_some();
+            }
+        }
+    }
+
+    /// Process a remote ICE candidate without its SDP prefix.
+    fn remote_cand(&mut self, net: &mut Net, c: &str) -> Result<(), Fault> {
+        let f: Vec<&str> = c.split_ascii_whitespace().collect();
+        let bad = || fault("OperationError", "Error processing ICE candidate");
+        if f.len() < 8 || f[6] != "typ" || c.len() > 1024 || f[1].parse::<u16>().is_err() || f[3].parse::<u32>().is_err() {
+            return Err(bad());
+        }
+        let port: u16 = f[5].parse().map_err(|_| bad())?;
+        // Ignore unsupported transports, separate RTCP components and candidates with port zero.
+        if !f[2].eq_ignore_ascii_case("udp") || f[1] != "1" || port == 0 {
+            return Ok(());
+        }
+        if self.staged.is_some() || self.restarting.is_some() {
+            // Reapply this candidate from the stored description when the restart takes effect.
+            return Ok(());
+        }
+        let key = (f[4].to_ascii_lowercase(), port, f[7].to_owned());
+        if self.remote_cands.len() >= MAX_REMOTE_CANDS && !self.remote_cands.contains(&key) {
+            return Ok(());
+        }
+        self.remote_cands.insert(key);
+        if f[4].parse::<IpAddr>().is_ok() {
+            let init = RTCIceCandidateInit { candidate: c.to_owned(), ..Default::default() };
+            self.restart_ice_failure_timer(net.now);
+            self.rtc.add_remote_candidate(init).map_err(|_| bad())
+        } else {
+            // Resolve a hostname, typically an mDNS name that conceals the peer's IP address.
+            let v = json!({"what": "resolve", "host": f[4]});
+            let ufrag = self.remote.latest().map(|d| d.ufrag.clone()).unwrap_or_default();
+            if f[4].len() <= 255 && let Some(n) = net.ask(self.ice.doc(), self.id, v) {
+                self.pending_lookups.insert(n, (c.to_owned(), ufrag));
+            }
+            Ok(())
+        }
+    }
+
+    /// Restart the ICE failure timer if it is running or has already expired.
+    fn restart_ice_failure_timer(&mut self, now: Instant) {
+        if self.ice_disconnected_since.is_some() || self.failed {
+            self.failed = false;
+            self.ice_disconnected_since = Some(now);
+        }
+    }
+
+    fn add_candidate(&mut self, net: &mut Net, v: &Value) -> Done {
+        if self.remote.latest().is_none() {
+            return Err(fault("InvalidStateError", "The remote description was null"));
+        }
+        let bad = |m: &str| Err(fault("OperationError", m));
+        let raw = text(v, "candidate");
+        let c = raw.strip_prefix("a=").unwrap_or(&raw).trim();
+        let line = c.strip_prefix("candidate:").unwrap_or(c).to_owned();
+        if line.contains(['\r', '\n']) {
+            return bad("Error processing ICE candidate");
+        }
+        let mid = v["sdpMid"].as_str();
+        let index = v["sdpMLineIndex"].as_u64().map(|i| i as usize);
+        let ufrag = v["usernameFragment"].as_str().filter(|u| !u.is_empty());
+        let own = line.split_once(" ufrag ").and_then(|(_, r)| r.split(' ').next()).filter(|_| ufrag.is_none());
+        let mut places = Vec::new();
+        let mut known = mid.is_none() && index.is_none();
+        let mut ends = Vec::new();
+        for (k, d) in [(0, &self.remote.current), (1, &self.remote.pending)] {
+            let Some(d) = d else { continue };
+            let s = parse(&d.text)?;
+            let at = match (mid, index) {
+                (Some(m), _) => s.find(m).or_else(|| s.media.iter().all(|x| x.mid().is_none()).then(|| m.parse().ok())?),
+                (None, Some(i)) => (i < s.media.len()).then_some(i),
+                _ if line.is_empty() => {
+                    // An empty candidate without a MID or index ends gathering for all sections.
+                    known = true;
+                    self.remote_end = true;
+                    ends.push(k);
+                    continue;
+                }
+                _ => s.transport(),
+            };
+            let Some(at) = at.filter(|a| *a < s.media.len()) else { continue };
+            known = true;
+            let theirs = s.attr(at, "ice-ufrag").unwrap_or("");
+            if ufrag.or(own).is_none_or(|u| u == theirs) {
+                places.push((k, s.media[at].mid().map(str::to_owned), theirs == d.ufrag, s.media[at].rejected()));
+            }
+        }
+        if !known {
+            return bad("No such m= section in the remote description");
+        }
+        for k in ends {
+            let d = if k == 0 { &mut self.remote.current } else { &mut self.remote.pending };
+            if let Some(d) = d && ufrag.is_none_or(|u| u == d.ufrag) {
+                for m in parse(&d.text)?.media.iter().filter(|m| !m.rejected()).filter_map(Section::mid) {
+                    d.text = with_candidates(&d.text, m, &[], true);
+                }
+            }
+        }
+        if places.is_empty() {
+            return if ufrag.is_some() { bad("Unknown usernameFragment") } else { Ok(self.state()) };
+        }
+        // Apply the candidate to the newest matching description and record it in every description with the same
+        // credentials.
+        if places.iter().any(|p| p.2 && !p.3) && !line.is_empty() {
+            self.remote_cand(net, &line)?;
+        }
+        self.look = true;
+        self.remote_end |= line.is_empty();
+        for (k, mid, ..) in places {
+            let d = if k == 0 { &mut self.remote.current } else { &mut self.remote.pending };
+            if let (Some(d), Some(mid)) = (d, mid) && d.text.len() < 512 * 1024 {
+                let c: Vec<String> = (!line.is_empty()).then(|| format!("candidate:{line}")).into_iter().collect();
+                d.text = with_candidates(&d.text, &mid, &c, line.is_empty());
+            }
+        }
+        Ok(self.state())
+    }
+
+    pub fn answer(&mut self, net: &mut Net, n: u64, a: Answer) {
+        let Some((line, ufrag)) = self.pending_lookups.remove(&n) else { return self.ice.answer(net, n, a) };
+        let Answer::Text(t) = a else { return };
+        if self.staged.is_some() || self.restarting.is_some() || self.remote.latest().is_none_or(|d| d.ufrag != ufrag) {
+            return;
+        }
+        let mut f: Vec<&str> = line.split_ascii_whitespace().collect();
+        for ip in t.lines().filter_map(|l| l.trim().split('%').next()).filter(|l| l.parse::<IpAddr>().is_ok()).take(4) {
+            f[4] = ip;
+            let init = RTCIceCandidateInit { candidate: f.join(" "), ..Default::default() };
+            let _ = self.rtc.add_remote_candidate(init);
+            self.restart_ice_failure_timer(net.now);
+            self.look = true;
+        }
+    }
+
+    fn create_channel(&mut self, v: &Value) -> Done {
+        let c = v["c"].as_u64().unwrap_or(0) as u32;
+        if !(1..1_000_000).contains(&c) || self.chans.contains_key(&c) || self.chans.len() >= MAX_CHANNELS {
+            return Err(fault("OperationError", "channel number"));
+        }
+        let short = |k: &str| v[k].as_u64().and_then(|n| u16::try_from(n).ok());
+        let negotiated = short("id").filter(|_| v["negotiated"] == true);
+        let init = RTCDataChannelInit {
+            ordered: v["ordered"].as_bool().unwrap_or(true),
+            max_packet_life_time: short("maxPacketLifeTime"),
+            max_retransmits: short("maxRetransmits"),
+            protocol: text(v, "protocol"),
+            negotiated,
+        };
+        let rtc = &mut self.rtc;
+        let mut taken = |ch: &Chan| ch.negotiated.or_else(|| rtc.data_channel(ch.id)?.stream_id()) == negotiated;
+        if negotiated.is_some() && self.chans.values().any(&mut taken) {
+            return Err(fault("OperationError", "The id is in use"));
+        }
+        let label = text(v, "label");
+        if label.len() > 65535 {
+            return Err(fault("TypeError", "label"));
+        }
+        let id = self.rtc.create_data_channel(&label, Some(init.clone())).map_err(|e| fault("OperationError", e))?.id();
+        self.look = true;
+        self.chans.insert(c, Chan { id, queue: VecDeque::new(), waiting: 0, empty: 0, open: false, closing: false, negotiated, label, init });
+        self.by_id.insert(id, c);
+        Ok(json!({}))
+    }
+
+    /// Process a data channel message from the page. Return an error for protocol violations.
+    pub fn send(&mut self, c: u32, is_text: bool, data: BytesMut) -> Result<(), ()> {
+        // Closing in this moment: rtc.js counts these bytes until the channel is closed.
+        let Some(ch) = self.chans.get_mut(&c).filter(|c| !c.closing) else { return Ok(()) };
+        let full = ch.waiting + data.len() > CHANNEL_MAX || ch.queue.len() > CHANNEL_MAX / MESSAGE;
+        if full || is_text && std::str::from_utf8(&data).is_err() {
+            return Err(());
+        }
+        ch.waiting += data.len();
+        ch.queue.push_back((is_text, data));
+        Ok(())
+    }
+
+    /// Fill the SCTP send window in round-robin order so a busy channel cannot block the others.
+    fn pump(&mut self, net: &Net, out: &mut Out) {
+        let ready = |c: &Chan| c.open && !c.queue.is_empty();
+        if !self.chans.values().any(ready) {
+            return;
+        }
+        let mut held = 0;
+        for ch in self.chans.values() {
+            held += self.rtc.data_channel(ch.id).map_or(0, |d| d.outstanding_bytes());
+        }
+        let mut dequeued_bytes: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut done = Vec::new();
+        while held < IN_SCTP {
+            let after = self.last_c + 1;
+            let next = self.chans.range(after..).chain(self.chans.range(..after)).find(|(_, c)| ready(c)).map(|(c, _)| *c);
+            let Some(c) = next else { break };
+            self.last_c = c;
+            let Some(ch) = self.chans.get_mut(&c) else { break };
+            let Some((is_text, data)) = ch.queue.pop_front() else { break };
+            let n = data.len();
+            ch.waiting -= n;
+            held += n + MESSAGE;
+            *dequeued_bytes.entry(c).or_default() += n;
+            if ch.closing && ch.queue.is_empty() {
+                done.push(ch.id);
+            }
+            let Some(mut d) = self.rtc.data_channel(ch.id) else { continue };
+            if n > self.max_message {
+                log::info!("channel {c}: {n} bytes are too much for the other side");
+                continue;
+            }
+            let sent = match String::from_utf8(if is_text { data.to_vec() } else { vec![] }) {
+                Ok(t) if is_text => d.send_text(net.now, t),
+                _ => d.send(net.now, data),
+            };
+            if let Err(e) = sent {
+                log::info!("send on channel {c}: {e}");
+            }
+        }
+        for (c, bytes) in dequeued_bytes {
+            self.ev(out, "channelsent", json!({"c": c, "bytes": bytes}));
+        }
+        for id in done {
+            self.close_stream(id);
+        }
+    }
+
+    fn close_stream(&mut self, id: RTCDataChannelId) {
+        if let Some(Err(e)) = self.rtc.data_channel(id).map(|mut d| d.close()) {
+            log::info!("close: {e}");
+        }
+    }
+
+    pub fn has_channel(&self, c: u32) -> bool {
+        self.chans.contains_key(&c)
+    }
+
+    /// Estimate memory usage so the engine can choose which document to close under memory pressure.
+    pub fn weight(&self) -> usize {
+        let count = self.next_index + self.trs.iter().filter(|t| t.index == usize::MAX).count();
+        let held = self.outstanding() + self.held + self.ice.waiting() * 256;
+        self.media.weight() + (64 << 10) + self.chans.len() * 2048 + count * 16384 + held
+    }
+
+    pub fn outstanding(&self) -> usize {
+        self.chans.values().map(|c| c.waiting + c.queue.len() * MESSAGE).sum()
+    }
+
+    fn stats(&mut self, net: &Net, v: &Value) -> Done {
+        let selector = match v["t"].as_u64() {
+            Some(t) => {
+                let i = self.tr(t as u32)?.index;
+                if v["side"] == "receive" { StatsSelector::Receiver(i.into()) } else { StatsSelector::Sender(i.into()) }
+            }
+            None => StatsSelector::None,
+        };
+        let mut list = stats::json(&self.rtc.get_stats(net.now, selector));
+        // The library truncates priority to 16 bits and omits the username fragment until the first ICE restart.
+        let remote = self.remote.latest().map(|d| d.text.as_str()).unwrap_or("");
+        let theirs: Vec<&str> = remote.lines().filter_map(|l| l.strip_prefix("a=candidate:")).collect();
+        for s in &mut list {
+            let priority = |c: &str| c.split(' ').nth(3).and_then(|p| p.parse::<u32>().ok());
+            let at = format!(" {} {} typ ", s["address"].as_str().unwrap_or(""), s["port"]);
+            let found = match s["type"].as_str() {
+                Some("local-candidate") => self.ice.cands.iter().find(|c| c.text.contains(&at)).and_then(|c| priority(&c.text)),
+                Some("remote-candidate") => theirs.iter().find(|c| c.contains(&at)).and_then(|c| priority(c)),
+                Some("transport") => {
+                    s["iceLocalUsernameFragment"] = json!(self.creds.0);
+                    None
+                }
+                Some("data-channel") => {
+                    let empty = self.chans.values().find(|c| s["id"] == format!("RTCDataChannel_{}", c.id)).map_or(0, |c| c.empty);
+                    s["bytesReceived"] = json!(s["bytesReceived"].as_u64().unwrap_or(0).saturating_sub(empty));
+                    continue;
+                }
+                _ => continue,
+            };
+            match found {
+                Some(p) => s["priority"] = json!(p),
+                None => drop(s.as_object_mut().and_then(|m| m.remove("priority"))),
+            }
+        }
+        self.media.stats(v, &mut list, |id| {
+            let tr = self.trs.iter().find(|tr| tr.t == id)?;
+            Some((tr.source.as_deref(), tr.remote.as_ref().map(|r| r.0.as_str())))
+        });
+        Ok(json!({"stats": list}))
+    }
+
+    /// Report assigned stream IDs where available and predict the remaining IDs using the library's allocation rule.
+    fn stream_ids(&mut self, client: bool) -> Value {
+        let mut out = Map::new();
+        let mut used = std::collections::HashSet::new();
+        let mut open = Vec::new();
+        for (c, ch) in &self.chans {
+            let id = ch.negotiated.or_else(|| self.rtc.data_channel(ch.id)?.stream_id());
+            match id {
+                Some(id) => {
+                    used.insert(id);
+                    out.insert(c.to_string(), json!(id));
+                }
+                None => open.push(*c),
+            }
+        }
+        let mut next = u16::from(!client);
+        for c in open {
+            while used.contains(&next) {
+                next = next.saturating_add(2);
+            }
+            if next >= 65534 {
+                break;
+            }
+            used.insert(next);
+            out.insert(c.to_string(), json!(next));
+        }
+        Value::Object(out)
+    }
+
+    fn sctp(&self) -> Value {
+        self.rtc.sctp().map_or(Value::Null, |s| {
+            json!({"state": s.state().to_string(), "maxMessageSize": self.max_message, "maxChannels": s.max_channels()})
+        })
+    }
+
+    fn state(&mut self) -> Value {
+        let trs: Vec<Value> = self
+            .trs
+            .iter()
+            .map(|t| {
+                let (track, streams) = t.remote.clone().unwrap_or_else(|| (t.msid.clone(), vec![]));
+                json!({"t": t.t, "mid": t.mid, "kind": t.kind.to_string(), "direction": t.direction.name(),
+                    "current": t.current.map(Dir::name), "stopped": t.stopped, "track": track, "streams": streams,
+                    "receiving": t.receiving, "only": t.only})
+            })
+            .collect();
+        if self.sig == Sig::Stable {
+            self.trs.retain(|t| !t.stopped);
+        }
+        let mut sctp = self.sctp();
+        if let (Some(client), true) = (self.dtls_client, sctp.is_object()) {
+            sctp["client"] = json!(client);
+            sctp["ids"] = self.stream_ids(client);
+        }
+        let trickle = self.remote.latest().and_then(|d| Sdp::parse(&d.text).ok()).map(|s| s.trickles());
+        json!({"state": {"signaling": self.sig.name(), "local": self.local.json(), "remote": self.remote.json(),
+            "canTrickle": trickle, "transceivers": trs, "sctp": sctp}})
+    }
+
+    /// Include state changes made before the operation failed so the page can stay synchronized.
+    pub fn after_fault(&mut self) -> Value {
+        self.state()["state"].take()
+    }
+
+    fn receive(rtc: &mut RTCPeerConnection, now: Instant, local_addr: SocketAddr, peer_addr: SocketAddr, message: BytesMut) {
+        if message.is_empty() || message.len() > 8192 && message[0] & 0xc0 == 0x80 {
+            return;
+        }
+        let transport = TransportContext { local_addr, peer_addr, transport_protocol: TransportProtocol::UDP, ecn: None };
+        if let Err(e) = rtc.handle_read(TaggedBytesMut { now, transport, message }) {
+            log::debug!("read: {e}");
+        }
+    }
+
+    pub fn readable(&mut self, net: &mut Net, token: u64, events: u32) {
+        let (rtc, now) = (&mut self.rtc, net.now);
+        let mut bytes = 0;
+        let mut first = Vec::new();
+        let (unseen, ours, mut checked) = (!self.checked, &self.creds.0, false);
+        let restarting = self.restarting.as_ref().map(|r| r.1.0.as_bytes());
+        self.ice.readable(net, token, events, |l, p, m| {
+            bytes += m.len();
+            checked |= unseen && stun::is_for(&m, ours.as_bytes());
+            if restarting.is_some_and(|u| stun::is_for(&m, u)) {
+                first.push((l, p, m));
+            } else {
+                Pc::receive(rtc, now, l, p, m);
+            }
+        });
+        if checked {
+            self.checked = true;
+            self.look = true;
+        }
+        if !first.is_empty() {
+            self.finish_restart(net);
+            first.into_iter().for_each(|(l, p, m)| Pc::receive(&mut self.rtc, now, l, p, m));
+        }
+        self.held = if self.stalled { self.held + bytes } else { 0 };
+    }
+
+    pub fn expired(&mut self, net: &mut Net) {
+        let (rtc, now) = (&mut self.rtc, net.now);
+        self.ice.expired(net, |l, p, m| Pc::receive(rtc, now, l, p, m));
+        if self.rtc.poll_timeout().is_some_and(|t| t <= now)
+            && let Err(e) = self.rtc.handle_timeout(now)
+        {
+            log::debug!("timeout: {e}");
+        }
+        if self.ice_disconnected_since.is_some_and(|s| s + ICE_FAILURE_TIMEOUT <= now) {
+            self.ice_disconnected_since = None;
+            self.failed = true;
+        }
+        if self.restarting.as_ref().is_some_and(|r| r.2 <= now) {
+            self.finish_restart(net);
+        }
+        self.look = true;
+    }
+
+    fn ev(&self, out: &mut Out, ev: &str, mut v: Value) {
+        v["pc"] = json!(self.id);
+        v["ev"] = json!(ev);
+        out.json(&v);
+    }
+
+    /// Process pending events until the connection is idle or the send queue is full.
+    pub fn drive(&mut self, net: &mut Net, out: &mut Out) {
+        let back = ((net.now - self.refilled).as_nanos() / PACE.as_nanos()).min(BURST.into()) as u32;
+        if back > 0 {
+            self.credit = (self.credit + back).min(BURST);
+            self.refilled = net.now;
+        }
+        let up = self.seen_dtls == "connected" && self.connected() && !self.ice.full() && self.credit > 0;
+        self.media.drive(&mut self.rtc, net.now, up, self.id, &self.cname, out);
+        loop {
+            let mut did = false;
+            while let Some(e) = self.ice.events.pop_front() {
+                did = true;
+                self.ice_event(net, out, e);
+            }
+            self.pump(net, out);
+            while self.credit > 0
+                && !self.ice.full()
+                && let Some(m) = self.rtc.poll_write()
+            {
+                did = true;
+                self.credit -= 1;
+                self.ice.send(net, m.transport.local_addr, m.transport.peer_addr, m.message);
+            }
+            while let Some(e) = self.rtc.poll_event() {
+                did = true;
+                self.event(net, out, e);
+            }
+            did |= self.deliver(out);
+            if !did {
+                break;
+            }
+        }
+        if std::mem::take(&mut self.look) {
+            self.watch(out);
+        }
+        // Avoid rescheduling immediately if the library returns a deadline in the past.
+        let floor = net.now + Duration::from_millis(1);
+        let (restart, failure) = (self.restarting.as_ref().map(|r| r.2), self.ice_disconnected_since.map(|s| s + ICE_FAILURE_TIMEOUT));
+        let all = [self.media.wake, self.rtc.poll_timeout(), self.ice.timeout(), restart, failure, (self.credit == 0).then_some(floor)];
+        self.wake = all.into_iter().flatten().min().map(|t| t.max(floor));
+    }
+
+    /// Deliver messages while the page has capacity. Leaving data in the library applies backpressure to the sender.
+    fn deliver(&mut self, out: &mut Out) -> bool {
+        let mut did = false;
+        loop {
+            while self.rtc.poll_media_read().is_some() {
+                did = true;
+            }
+            self.stalled = !out.room();
+            if self.stalled {
+                return did;
+            }
+            let Some(m) = self.rtc.poll_data_read().or_else(|| self.rtc.poll_read()) else { return did };
+            did = true;
+            if let RTCMessage::DataChannelMessage(id, m) = m.message
+                && let Some(c) = self.by_id.get(&id)
+            {
+                if let Some(h) = self.chans.get_mut(c)
+                    && m.data.is_empty()
+                {
+                    h.empty += 1;
+                }
+                out.data(if m.is_string { 1 } else { 2 }, *c, &m.data);
+            }
+        }
+    }
+
+    fn ice_event(&mut self, net: &mut Net, out: &mut Out, e: Ev) {
+        match e {
+            Ev::State(g) => {
+                let name = match g {
+                    Gathering::New => "new",
+                    Gathering::Gathering => "gathering",
+                    Gathering::Complete => "complete",
+                };
+                let mut v = json!({"state": name});
+                if g == Gathering::Complete {
+                    if self.ice.ufrag() == self.creds.0 {
+                        let _ = self.rtc.add_local_candidate(RTCIceCandidateInit::default());
+                    }
+                    if self.write_cands(&[], true) {
+                        v["local"] = self.local.json();
+                    }
+                    self.leave_old(net);
+                }
+                self.ev(out, "gathering", v);
+                self.look = true;
+            }
+            Ev::Cand(c) => {
+                self.local_cand(&c);
+                self.write_cands(std::slice::from_ref(&c.text), false);
+                let ufrag = self.ice.ufrag();
+                let of = self.local.each().filter(|d| d.ufrag == ufrag).last();
+                let (mid, index) = of.map_or((String::new(), 0), |d| (d.mid.clone(), d.index));
+                let v = json!({"candidate": c.text, "sdpMid": mid, "sdpMLineIndex": index, "usernameFragment": self.ice.ufrag(),
+                    "url": c.url, "relayProtocol": c.protocol, "local": self.local.json()});
+                self.ev(out, "candidate", v);
+            }
+            Ev::Error { address, url, code, text } => {
+                let v = json!({"address": address.map(|a| a.ip().to_string()), "port": address.map(|a| a.port()), "url": url,
+                    "errorCode": code, "errorText": text});
+                self.ev(out, "candidateerror", v);
+            }
+        }
+    }
+
+    /// Add candidates to every local description with matching ICE credentials.
+    fn write_cands(&mut self, cands: &[String], end: bool) -> bool {
+        let ufrag = self.ice.ufrag().to_owned();
+        let mut any = false;
+        for d in self.local.each().filter(|d| d.ufrag == ufrag) {
+            d.text = with_candidates(&d.text, &d.mid, cands, end);
+            any = true;
+        }
+        any
+    }
+
+    /// Release the previous sockets once the new pair is active and gathering has completed.
+    fn leave_old(&mut self, net: &mut Net) {
+        let on = matches!(self.ice_state, RTCIceConnectionState::Connected | RTCIceConnectionState::Completed);
+        if self.old_sockets && on && self.ice.state == Gathering::Complete && self.ice.ufrag() == self.creds.0 {
+            self.old_sockets = false;
+            self.ice.commit(net);
+        }
+    }
+
+    fn event(&mut self, net: &mut Net, out: &mut Out, e: RTCPeerConnectionEvent) {
+        match e {
+            RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(s) => {
+                self.ice_state = s;
+                self.failed = false;
+                self.ice_disconnected_since = (!self.connected()).then_some(net.now);
+                self.ice.quiet = self.connected();
+                self.watch(out);
+                self.leave_old(net);
+                self.look = true;
+            }
+            RTCPeerConnectionEvent::OnConnectionStateChangeEvent(s) => {
+                if s != self.state && s != RTCPeerConnectionState::Closed {
+                    self.state = s;
+                    self.watch(out);
+                }
+            }
+            RTCPeerConnectionEvent::OnDataChannel(e) => self.channel(out, e),
+            _ => {}
+        }
+    }
+
+    fn channel(&mut self, out: &mut Out, e: RTCDataChannelEvent) {
+        self.look = true;
+        match e {
+            RTCDataChannelEvent::OnOpen(id) => {
+                let known = self.by_id.get(&id).copied();
+                let Some(d) = self.rtc.data_channel(id) else { return };
+                let stream = d.stream_id();
+                if let Some(c) = known {
+                    if let Some(ch) = self.chans.get_mut(&c).filter(|c| !c.open) {
+                        ch.open = true;
+                        self.ev(out, "channelopen", json!({"c": c, "id": stream}));
+                    }
+                    return;
+                }
+                let c = number(&self.next);
+                let v = json!({"c": c, "label": d.label(), "ordered": d.ordered(), "maxPacketLifeTime": d.max_packet_life_time(),
+                    "maxRetransmits": d.max_retransmits(), "protocol": d.protocol(), "id": stream});
+                if self.chans.len() >= MAX_CHANNELS {
+                    if let Some(mut d) = self.rtc.data_channel(id) {
+                        let _ = d.close();
+                    }
+                    return;
+                }
+                self.watch(out);
+                self.ev(out, "channel", v);
+                self.by_id.insert(id, c);
+                self.chans.insert(c, Chan { id, queue: VecDeque::new(), waiting: 0, empty: 0, open: true, closing: false, negotiated: None,
+                    label: String::new(), init: RTCDataChannelInit::default() });
+            }
+            RTCDataChannelEvent::OnClosing(id) => {
+                let Some(c) = self.by_id.get(&id).copied() else { return };
+                if let Some(ch) = self.chans.get_mut(&c).filter(|c| !c.closing) {
+                    ch.closing = true;
+                    self.ev(out, "channelclosing", json!({"c": c}));
+                }
+            }
+            RTCDataChannelEvent::OnClose(id) => {
+                let Some(c) = self.by_id.remove(&id) else { return };
+                let Some(ch) = self.chans.remove(&c) else { return };
+                let mut v = json!({"c": c});
+                let up = self.rtc.sctp().is_some_and(|s| s.state() == RTCSctpTransportState::Connected);
+                if up && !ch.closing && ch.open {
+                    // The peer reset the stream. The library reports only the final close.
+                    self.ev(out, "channelclosing", v.clone());
+                } else if !ch.closing && ch.open {
+                    // The SCTP association closed without a stream reset.
+                    let why = "User-Initiated Abort, reason=Close called";
+                    v["error"] = json!({"detail": "sctp-failure", "message": why, "sctpCauseCode": 12});
+                } else if !ch.open && !ch.closing {
+                    v["error"] = json!({"detail": "data-channel-failure", "message": "The channel could not be opened"});
+                }
+                self.ev(out, "channelclosed", v);
+            }
+            _ => {}
+        }
+    }
+
+    /// Access the shared DTLS transport through SCTP or an RTP sender.
+    fn transport<T>(&mut self, look: impl FnOnce(&RTCDtlsTransport<'_>) -> T) -> Option<T> {
+        if let Some(s) = self.rtc.sctp() {
+            return Some(look(&s.transport()));
+        }
+        let mut look = Some(look);
+        for i in 0..self.trs.len() {
+            let index = self.trs[i].index;
+            let seen = self.sender(index, |s| s.transport().and_then(|t| look.take().map(|l| l(&t))));
+            if let Some(Some(x)) = seen {
+                return Some(x);
+            }
+        }
+        None
+    }
+
+    /// Temporarily enable sending to access the sender, then restore the original direction.
+    fn sender<T>(&mut self, index: usize, f: impl FnOnce(&mut RTCRtpSender<'_>) -> T) -> Option<T> {
+        let mut t = self.rtc.rtp_transceiver(index)?;
+        let direction = t.direction();
+        t.set_direction(RTCRtpTransceiverDirection::Sendrecv);
+        let r = self.rtc.rtp_sender(index.into()).map(|mut s| f(&mut s));
+        if let Some(mut t) = self.rtc.rtp_transceiver(index) {
+            t.set_direction(direction);
+        }
+        r
+    }
+
+    fn ice_role(&mut self) -> &'static str {
+        match self.transport(|d| d.ice_transport().role()) {
+            Some(RTCIceRole::Controlling) => "controlling",
+            Some(RTCIceRole::Controlled) => "controlled",
+            _ if self.offered_first.unwrap_or(self.sig != Sig::RemoteOffer) => "controlling",
+            _ => "controlled",
+        }
+    }
+
+    fn connected(&self) -> bool {
+        matches!(self.ice_state, RTCIceConnectionState::Connected | RTCIceConnectionState::Completed)
+    }
+
+    fn tell_ice(&mut self, out: &mut Out) {
+        let s = if self.failed { RTCIceConnectionState::Failed } else { self.ice_state };
+        // The library starts checks when credentials arrive. Report checking to the page only after the first pair
+        // exists.
+        let early = s == RTCIceConnectionState::Checking && self.remote_cands.is_empty() && !self.checked;
+        // Publish the selected pair before notifying the page of the connection state.
+        let blind = self.connected() && self.seen_pair.0.is_empty() && self.state != RTCPeerConnectionState::Connected;
+        if s.to_string() == self.reported_ice_state || early || blind {
+            return;
+        }
+        let role = self.ice_role();
+        if self.reported_ice_state == "new" && self.connected() {
+            self.ev(out, "ice", json!({"state": "checking", "role": role}));
+            self.reported_ice_state = "checking".into();
+            self.tell_connection(out, RTCPeerConnectionState::Connecting);
+        }
+        self.reported_ice_state = s.to_string();
+        self.ev(out, "ice", json!({"state": self.reported_ice_state, "role": role}));
+    }
+
+    fn tell_connection(&mut self, out: &mut Out, s: RTCPeerConnectionState) {
+        let s = s.to_string();
+        let early = s == "connecting" && self.reported_ice_state == "new";
+        if s != self.reported_connection_state && !early {
+            self.ev(out, "connection", json!({"state": s}));
+            self.reported_connection_state = s;
+        }
+    }
+
+    /// Detect state changes for which the library emits no event.
+    fn watch(&mut self, out: &mut Out) {
+        self.look = false;
+        let seen = self.transport(|d| {
+            let pair = d.ice_transport().get_selected_candidate_pair().map(|p| (p.local().clone(), p.remote().clone()));
+            (d.state().to_string(), d.get_remote_certificates().to_vec(), pair)
+        });
+        let Some((state, certs, pair)) = seen else {
+            self.tell_ice(out);
+            return;
+        };
+        if let Some((local, remote)) = pair {
+            let mine = format!(" {} {} typ ", local.address, local.port);
+            let known = self.ice.cands.iter().find(|c| c.text.contains(&mine)).map(|c| c.text.clone());
+            let now = (known.unwrap_or_else(|| cand_text(&local)), cand_text(&remote));
+            if now != self.seen_pair {
+                self.ev(out, "pair", json!({"local": now.0, "remote": now.1}));
+                self.seen_pair = now;
+            }
+        }
+        self.tell_ice(out);
+        // The handshake cannot have begun without a pair.
+        if state != self.seen_dtls && (state != "connecting" || self.connected()) {
+            let certs: Vec<String> = certs.iter().map(|c| crate::base64(c)).collect();
+            self.ev(out, "dtls", json!({"state": state, "remoteCertificates": certs}));
+            self.seen_dtls = state;
+        }
+        let sctp = self.sctp();
+        if sctp != self.seen_sctp && sctp.is_object() {
+            self.ev(out, "sctp", sctp.clone());
+            self.seen_sctp = sctp;
+        }
+        self.tell_connection(out, if self.failed { RTCPeerConnectionState::Failed } else { self.state });
+        // A negotiated channel created after SCTP connects opens without an event.
+        let mut open = Vec::new();
+        for (c, ch) in self.chans.iter().filter(|(_, c)| !c.open && !c.closing && c.negotiated.is_some()) {
+            if self.rtc.data_channel(ch.id).is_some_and(|d| d.ready_state() == RTCDataChannelState::Open) {
+                open.push((*c, ch.id));
+            }
+        }
+        for (_, id) in open {
+            self.channel(out, RTCDataChannelEvent::OnOpen(id));
+        }
+    }
+
+    /// Close the connection on behalf of the page. Notify the peer and stop sending events to the page.
+    pub fn close(&mut self, net: &mut Net) {
+        let _ = self.rtc.close();
+        for _ in 0..BURST {
+            let Some(m) = self.rtc.poll_write() else { break };
+            self.ice.send(net, m.transport.local_addr, m.transport.peer_addr, m.message);
+        }
+        self.ice.close(net);
+    }
+
+    /// Report a failure internal to this peer connection.
+    pub fn broken(id: u32, out: &mut Out) {
+        for (ev, v) in [
+            ("error", json!({"message": "The connection failed inside the engine"})),
+            ("ice", json!({"state": "failed", "role": "controlling"})),
+            ("connection", json!({"state": "failed"})),
+        ] {
+            let mut v = v;
+            v["pc"] = json!(id);
+            v["ev"] = json!(ev);
+            out.json(&v);
+        }
+    }
+}
+
+/// Convert negotiated codecs to the format expected by setCodecPreferences.
+fn section_codecs(m: &Section) -> Value {
+    let mut out = Vec::new();
+    for p in m.m().skip(3) {
+        let of = |k: &str| m.attrs(k).find_map(|v| v.strip_prefix(p)?.strip_prefix(' ')).map(str::to_owned);
+        let Some(map) = of("rtpmap") else { continue };
+        let mut parts = map.split('/');
+        out.push(json!({"mimeType": format!("{}/{}", m.kind(), parts.next().unwrap_or("")),
+            "clockRate": parts.next().and_then(|r| r.parse::<u32>().ok()), "sdpFmtpLine": of("fmtp").unwrap_or_default()}));
+    }
+    Value::Array(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_keeps_the_crate_weight() {
+        let mut net = Net::new().unwrap();
+        let config = json!({"codecs":{"audio":[{"mimeType":"audio/opus","clockRate":48000,"channels":2}]}});
+        let next = Rc::new(Cell::new(1_000_000));
+        let mut a = Pc::new(next.clone(), &net, 1, 1, &config, None).ok().unwrap();
+        let mut b = Pc::new(next, &net, 1, 2, &config, None).ok().unwrap();
+        a.add_transceiver(&json!({"t":1,"kind":"audio"})).ok().unwrap();
+        let offer = a.create_offer(false).ok().unwrap();
+        let empty = b.weight();
+        b.set_remote(&mut net, "offer", &offer).ok().unwrap();
+        b.set_remote(&mut net, "rollback", "").ok().unwrap();
+        assert!(b.trs.is_empty());
+        assert_eq!(b.weight(), empty + 16384);
+    }
+}

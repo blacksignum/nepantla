@@ -1,0 +1,64 @@
+Nepantla
+
+Original Nepantla files
+-----------------------
+
+Copyright © 2026 Goulielmos (for the Anhaven Project)
+
+Nepantla's original files are licensed under the GNU General Public License,
+version 3 only. See LICENSE or LICENSES/GPL-3.0.txt for the full text.
+
+Files derived from third-party sources
+--------------------------------------
+
+SOURCES.txt lists the original files, their sources and their checksums.
+
+  src/android/provider-list/res/xml/config_webview_packages.xml
+    Copyright 2015 The Android Open Source Project.
+    This file adds Nepantla to the Android Open Source Project's list of
+    WebView providers.
+    GPL-3.0-only AND Apache-2.0 (LICENSES/Apache-2.0.txt).
+
+  src/android/native/aw_draw_fn.h
+    Copyright 2018 The Chromium Authors.
+    This header adapts the declarations for Chromium's draw functor
+    interface from the version of draw_fn.h included in Android.
+    GPL-3.0-only AND BSD-3-Clause (LICENSES/BSD-3-Clause-Chromium.txt).
+
+Platform compatibility
+----------------------
+
+Nepantla uses the following identifiers for compatibility with Android,
+AndroidX and WebKitGTK. The files that define them contain only original
+Nepantla code.
+
+  com.android.webview.chromium.*
+  org.chromium.support_lib_glue.SupportLibReflectionUtil
+  android.webkit.*
+  webkit_web_process_extension_initialize_with_user_data
+
+The android.webkit.* stubs are used only at compile time. They are never
+packaged in the APK.
+
+Nepantla uses handwritten declarations to call installed libraries without
+copying their headers. The declarations for GStreamer 1.0 and GObject are
+in src/gstreamer/nepantla_gst.h. Those for WebKitGTK, JavaScriptCore and
+GLib appear at the top of src/extension/*.c and src/extension/*.h.
+
+Binary distributions
+--------------------
+
+This notice covers the source distribution. Each binary distribution must
+also include the applicable notices for the following components.
+
+  * Rust crates marked as "carried" in src/host/CRATES.txt
+  * Rust and Android NDK runtime libraries
+  * Code generated from Wayland protocol files
+
+The licenses for these Rust crates include MIT, Apache-2.0, ISC,
+BSD-3-Clause, Unicode-3.0, Unlicense and Zlib. To collect the license
+notices for the crates, run the following command from the project root.
+
+  python3 tools/crates.py notices FILE
+
+Replace FILE with the output path.

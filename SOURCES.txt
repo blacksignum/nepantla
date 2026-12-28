@@ -1,0 +1,24 @@
+Third-party inputs of Nepantla
+
+In the source tree
+  src/android/provider-list/res/xml/config_webview_packages.xml
+    https://android.googlesource.com/platform/frameworks/base, branch android14-release,
+    core/res/res/xml/config_webview_packages.xml
+    SHA-256 of the original 0e622fc5bbc810020c5f11d5877ce34489213480bfe21272f9858759498842cf; modified
+  src/android/native/aw_draw_fn.h
+    https://android.googlesource.com/platform/frameworks/base, branch android14-release,
+    native/webview/plat_support/draw_fn.h (a copy of Chromium's android_webview/public/browser/draw_fn.h)
+    SHA-256 of the original 0dc7e7f6ca5bd6433c737874868b3cdd7076872523caab50d25bed3c2d3616f7; rewritten
+  LICENSES/BSD-3-Clause-Chromium.txt
+    https://chromium.googlesource.com/chromium/src, LICENSE, read on 2026-12-23, without its comment marks
+    SHA-256 of the original 368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b
+
+To build
+  Rust 1.100.0; the crates of src/host/Cargo.lock, from crates.io, with their SHA-256 there. src/host/CRATES.txt lists
+    version, license and origin of each; tools/crates.py makes it and refuses a license that was not looked at
+  Android NDK r30; JDK 17; android.jar of platform android-33-ext5; build tools 34 (aapt2, d8, zipalign, apksigner)
+  GCC 15 or newer (#embed)
+
+Installed on the Linux system, called and not distributed
+  WebKitGTK 6.0 and JavaScriptCore, GTK 4 (4.18 or newer), GStreamer 1.0 with the codecs and webrtcdsp of its plugins,
+  GLib, libsoup 3, Pango, cairo, gdk-pixbuf, graphene, HarfBuzz, GnuTLS; bubblewrap; systemd (optional, for memory and process limits)

@@ -1,0 +1,13 @@
+# Copyright © 2026 Goulielmos (for the Anhaven Project)
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "nepantla-rtc-sound"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+nepantla-link = { path = "../link" }
+libc = "0.2"

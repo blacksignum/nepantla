@@ -1,0 +1,15 @@
+# Copyright © 2026 Goulielmos (for the Anhaven Project)
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "nepantla-compositor"
+version = "0.3.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+nepantla-link = { path = "../link" }
+libc = "0.2"
+wayland-protocols = { version = "0.32", features = ["server", "unstable", "staging"] }
+wayland-server = "0.31"

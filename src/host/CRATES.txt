@@ -1,0 +1,223 @@
+Rust crates of src/host on Linux x86_64, from Cargo.lock. Made by tools/crates.py; do not edit.
+carried: its code is in the programs. build: used only to compile them.
+
+aead	0.6.1	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/traits
+aes	0.9.4	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/block-ciphers
+asn1-rs	0.7.2	MIT OR Apache-2.0	carried	https://github.com/rusticata/asn1-rs.git
+asn1-rs-derive	0.6.0	MIT OR Apache-2.0	build	https://github.com/rusticata/asn1-rs.git
+asn1-rs-impl	0.2.0	MIT/Apache-2.0	build	https://github.com/rusticata/asn1-rs.git
+autocfg	1.5.2	Apache-2.0 OR MIT	build	https://github.com/cuviper/autocfg
+base64	0.22.1	MIT OR Apache-2.0	carried	https://github.com/marshallpierce/rust-base64
+base64	0.23.1	MIT OR Apache-2.0	carried	https://github.com/marshallpierce/rust-base64
+bit-vec	0.9.1	Apache-2.0 OR MIT	carried	https://github.com/contain-rs/bit-vec
+bitflags	2.13.2	MIT OR Apache-2.0	carried	https://github.com/bitflags/bitflags
+block-buffer	0.12.3	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/utils
+bytecheck	0.8.3	MIT	carried	https://github.com/rkyv/bytecheck
+bytecheck_derive	0.8.3	MIT	build	https://github.com/rkyv/bytecheck
+byteorder	1.5.1	Unlicense OR MIT	carried	https://github.com/BurntSushi/byteorder
+bytes	1.12.2	MIT	carried	https://github.com/tokio-rs/bytes
+cairo-rs	0.22.11	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+cairo-sys-rs	0.22.9	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+cc	1.15.0	MIT OR Apache-2.0	build	https://github.com/rust-lang/cc-rs
+ccm	0.6.1	Apache-2.0 OR MIT	carried	https://github.com/RustCrypto/AEADs
+cfg-expr	0.20.11	MIT OR Apache-2.0	build	https://github.com/EmbarkStudios/cfg-expr
+cfg-if	1.0.5	MIT OR Apache-2.0	carried	https://github.com/rust-lang/cfg-if
+cfg_aliases	0.2.2	MIT	build	https://github.com/katharostech/cfg_aliases
+chacha20	0.10.2	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/stream-ciphers
+cipher	0.5.3	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/traits
+cmov	0.5.4	Apache-2.0 OR MIT	carried	https://github.com/RustCrypto/utils
+const-oid	0.10.3	Apache-2.0 OR MIT	carried	https://github.com/RustCrypto/formats
+cpubits	0.1.1	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/utils
+cpufeatures	0.3.2	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/utils
+crc	3.4.0	MIT OR Apache-2.0	carried	https://github.com/mrhooray/crc-rs.git
+crc-catalog	2.5.0	MIT OR Apache-2.0	carried	https://github.com/akhilles/crc-catalog.git
+crc32c	0.6.9	MIT OR Apache-2.0	carried	https://github.com/zowens/crc32c
+crypto-common	0.2.2	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/traits
+ctr	0.10.1	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/block-modes
+ctutils	0.4.9	Apache-2.0 OR MIT	carried	https://github.com/RustCrypto/utils
+data-encoding	2.11.1	MIT	carried	https://github.com/ia0/data-encoding
+der-parser	10.0.0	MIT OR Apache-2.0	carried	https://github.com/rusticata/der-parser.git
+deranged	0.5.9	MIT OR Apache-2.0	carried	https://github.com/jhpratt/deranged
+digest	0.11.3	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/traits
+displaydoc	0.2.7	MIT OR Apache-2.0	build	https://github.com/yaahc/displaydoc
+downcast-rs	1.2.1	MIT/Apache-2.0	carried	https://github.com/marcianx/downcast-rs
+equivalent	1.0.3	Apache-2.0 OR MIT	carried	https://github.com/indexmap-rs/equivalent
+errno	0.3.15	MIT OR Apache-2.0	carried	https://github.com/lambda-fairy/rust-errno
+field-offset	0.3.7	MIT OR Apache-2.0	carried	https://github.com/Diggsey/rust-field-offset
+find-msvc-tools	0.1.18	MIT OR Apache-2.0	build	https://github.com/rust-lang/cc-rs
+form_urlencoded	1.2.3	MIT OR Apache-2.0	carried	https://github.com/servo/rust-url
+futures-channel	0.3.34	MIT OR Apache-2.0	carried	https://github.com/rust-lang/futures-rs
+futures-core	0.3.34	MIT OR Apache-2.0	carried	https://github.com/rust-lang/futures-rs
+futures-executor	0.3.34	MIT OR Apache-2.0	carried	https://github.com/rust-lang/futures-rs
+futures-io	0.3.34	MIT OR Apache-2.0	carried	https://github.com/rust-lang/futures-rs
+futures-macro	0.3.34	MIT OR Apache-2.0	build	https://github.com/rust-lang/futures-rs
+futures-task	0.3.34	MIT OR Apache-2.0	carried	https://github.com/rust-lang/futures-rs
+futures-util	0.3.34	MIT OR Apache-2.0	carried	https://github.com/rust-lang/futures-rs
+gdk-pixbuf	0.22.11	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+gdk-pixbuf-sys	0.22.9	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+gdk4	0.11.5	MIT	carried	https://github.com/gtk-rs/gtk4-rs
+gdk4-sys	0.11.5	MIT	carried	https://github.com/gtk-rs/gtk4-rs
+getrandom	0.2.17	MIT OR Apache-2.0	carried	https://github.com/rust-random/getrandom
+getrandom	0.4.4	MIT OR Apache-2.0	carried	https://github.com/rust-random/getrandom
+gio	0.22.11	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+gio-sys	0.22.11	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+glib	0.22.11	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+glib-macros	0.22.11	MIT	build	https://github.com/gtk-rs/gtk-rs-core
+glib-sys	0.22.11	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+gobject-sys	0.22.9	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+graphene-rs	0.22.8	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+graphene-sys	0.22.9	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+gsk4	0.11.5	MIT	carried	https://github.com/gtk-rs/gtk4-rs
+gsk4-sys	0.11.5	MIT	carried	https://github.com/gtk-rs/gtk4-rs
+gtk4	0.11.5	MIT	carried	https://github.com/gtk-rs/gtk4-rs
+gtk4-macros	0.11.5	MIT	build	https://github.com/gtk-rs/gtk4-rs
+gtk4-sys	0.11.5	MIT	carried	https://github.com/gtk-rs/gtk4-rs
+hashbrown	0.17.2	MIT OR Apache-2.0	carried	https://github.com/rust-lang/hashbrown
+heck	0.5.0	MIT OR Apache-2.0	build	https://github.com/withoutboats/heck
+hex	0.4.3	MIT OR Apache-2.0	carried	https://github.com/KokaKiwi/rust-hex
+hmac	0.13.0	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/MACs
+hybrid-array	0.4.16	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/hybrid-array
+icu_collections	2.4.0	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+icu_locale_core	2.4.0	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+icu_normalizer	2.4.0	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+icu_normalizer_data	2.4.0	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+icu_properties	2.4.0	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+icu_properties_data	2.4.0	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+icu_provider	2.4.0	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+idna	1.1.0	MIT OR Apache-2.0	carried	https://github.com/servo/rust-url/
+idna_adapter	1.2.2	Apache-2.0 OR MIT	carried	https://github.com/hsivonen/idna_adapter
+indexmap	2.15.0	Apache-2.0 OR MIT	carried	https://github.com/indexmap-rs/indexmap
+inout	0.2.6	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/utils
+itoa	1.0.19	MIT OR Apache-2.0	carried	https://github.com/dtolnay/itoa
+javascriptcore6	0.6.0	MIT	carried	https://gitlab.gnome.org/World/Rust/webkit6-rs
+javascriptcore6-sys	0.6.0	MIT	carried	https://gitlab.gnome.org/World/Rust/webkit6-rs
+lazy_static	1.5.1	MIT OR Apache-2.0	carried	https://github.com/rust-lang-nursery/lazy-static.rs
+libc	0.2.192	MIT OR Apache-2.0	carried	https://github.com/rust-lang/libc
+linux-raw-sys	0.12.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	carried	https://github.com/sunfishcode/linux-raw-sys
+litemap	0.8.3	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+log	0.4.35	MIT OR Apache-2.0	carried	https://github.com/rust-lang/log
+md-5	0.11.0	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/hashes
+memchr	2.8.4	Unlicense OR MIT	carried	https://github.com/BurntSushi/memchr
+memoffset	0.9.1	MIT	carried	https://github.com/Gilnaa/memoffset
+minimal-lexical	0.2.1	MIT/Apache-2.0	carried	https://github.com/Alexhuszagh/minimal-lexical
+munge	0.4.7	MIT	carried	https://github.com/djkoloski/munge
+munge_macro	0.4.7	MIT	build	https://github.com/djkoloski/munge
+nix	0.31.4	MIT	carried	https://github.com/nix-rust/nix
+nom	7.1.3	MIT	carried	https://github.com/Geal/nom
+num-bigint	0.4.8	MIT OR Apache-2.0	carried	https://github.com/rust-num/num-bigint
+num-conv	0.2.2	MIT OR Apache-2.0	carried	https://github.com/jhpratt/num-conv
+num-integer	0.1.47	MIT OR Apache-2.0	carried	https://github.com/rust-num/num-integer
+num-traits	0.2.19	MIT OR Apache-2.0	carried	https://github.com/rust-num/num-traits
+oid-registry	0.8.1	MIT OR Apache-2.0	carried	https://github.com/rusticata/oid-registry.git
+once_cell	1.21.4	MIT OR Apache-2.0	carried	https://github.com/matklad/once_cell
+pango	0.22.9	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+pango-sys	0.22.11	MIT	carried	https://github.com/gtk-rs/gtk-rs-core
+pem	4.0.1	MIT	carried	https://github.com/jcreekmore/pem-rs.git
+percent-encoding	2.3.2	MIT OR Apache-2.0	carried	https://github.com/servo/rust-url/
+pin-project-lite	0.2.19	Apache-2.0 OR MIT	carried	https://github.com/taiki-e/pin-project-lite
+pkg-config	0.3.34	MIT OR Apache-2.0	build	https://github.com/rust-lang/pkg-config-rs
+potential_utf	0.1.6	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+powerfmt	0.2.1	MIT OR Apache-2.0	carried	https://github.com/jhpratt/powerfmt
+proc-macro-crate	3.5.0	MIT OR Apache-2.0	build	https://github.com/bkchr/proc-macro-crate
+proc-macro2	1.0.107	MIT OR Apache-2.0	build	https://github.com/dtolnay/proc-macro2
+ptr_meta	0.3.2	MIT	carried	https://github.com/rkyv/ptr_meta
+ptr_meta_derive	0.3.2	MIT	build	https://github.com/rkyv/ptr_meta
+quick-xml	0.41.0	MIT	build	https://github.com/tafia/quick-xml
+quote	1.0.47	MIT OR Apache-2.0	build	https://github.com/dtolnay/quote
+rancor	0.1.3	MIT	carried	https://github.com/rkyv/rancor
+rand	0.10.5	MIT OR Apache-2.0	carried	https://github.com/rust-random/rand
+rand_core	0.10.1	MIT OR Apache-2.0	carried	https://github.com/rust-random/rand_core
+rcgen	0.14.12	MIT OR Apache-2.0	carried	https://github.com/rustls/rcgen
+rend	0.5.4	MIT	carried	https://github.com/djkoloski/rend
+ring	0.17.14	Apache-2.0 AND ISC	carried	https://github.com/briansmith/ring
+rkyv	0.8.18	MIT	carried	https://github.com/rkyv/rkyv
+rkyv_derive	0.8.18	MIT	build	https://github.com/rkyv/rkyv
+rtc	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-crypto	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-datachannel	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-dtls	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-ice	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-interceptor	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-mdns	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-media	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-rtcp	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-rtp	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-sctp	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-sdp	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-shared	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-srtp	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-stun	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rtc-turn	0.21.5	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/rtc
+rustc-hash	2.1.5	Apache-2.0 OR MIT	carried	https://github.com/rust-lang/rustc-hash
+rustc_version	0.4.1	MIT OR Apache-2.0	build	https://github.com/djc/rustc-version-rs
+rusticata-macros	4.1.0	MIT/Apache-2.0	carried	https://github.com/rusticata/rusticata-macros.git
+rustix	1.1.6	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	carried	https://github.com/bytecodealliance/rustix
+rustls	0.23.49	Apache-2.0 OR ISC OR MIT	carried	https://github.com/rustls/rustls
+rustls-pki-types	1.16.0	MIT OR Apache-2.0	carried	https://github.com/rustls/pki-types
+rustls-webpki	0.103.17	ISC	carried	https://github.com/rustls/webpki
+sansio	1.0.1	MIT/Apache-2.0	carried	https://github.com/webrtc-rs/sansio
+semver	1.0.28	MIT OR Apache-2.0	build	https://github.com/dtolnay/semver
+serde	1.0.230	MIT OR Apache-2.0	carried	https://github.com/serde-rs/serde
+serde_core	1.0.230	MIT OR Apache-2.0	carried	https://github.com/serde-rs/serde
+serde_derive	1.0.230	MIT OR Apache-2.0	build	https://github.com/serde-rs/serde
+serde_json	1.0.157	MIT OR Apache-2.0	carried	https://github.com/serde-rs/json
+serde_spanned	1.1.3	MIT OR Apache-2.0	build	https://github.com/toml-rs/toml
+sha1	0.11.0	MIT OR Apache-2.0	carried	https://github.com/RustCrypto/hashes
+shlex	2.0.1	MIT OR Apache-2.0	build	https://github.com/comex/rust-shlex
+simdutf8	0.1.5	MIT OR Apache-2.0	carried	https://github.com/rusticstuff/simdutf8
+slab	0.4.12	MIT	carried	https://github.com/tokio-rs/slab
+smallvec	1.16.7	MIT OR Apache-2.0	carried	https://github.com/smallvec/smallvec
+socket2	0.6.7	MIT OR Apache-2.0	carried	https://github.com/rust-lang/socket2
+soup3	0.9.0	MIT	carried	https://gitlab.gnome.org/World/Rust/soup3-rs
+soup3-sys	0.9.0	MIT	carried	https://gitlab.gnome.org/World/Rust/soup3-rs
+stable_deref_trait	1.2.1	MIT OR Apache-2.0	carried	https://github.com/storyyeller/stable_deref_trait
+substring	1.4.5	MIT OR Apache-2.0	carried	https://github.com/Anders429/substring
+subtle	2.6.1	BSD-3-Clause	carried	https://github.com/dalek-cryptography/subtle
+syn	2.0.119	MIT OR Apache-2.0	build	https://github.com/dtolnay/syn
+syn	3.0.10	MIT OR Apache-2.0	build	https://github.com/dtolnay/syn
+synstructure	0.13.2	MIT	build	https://github.com/mystor/synstructure
+synstructure	0.14.0	MIT	build	https://github.com/mystor/synstructure
+system-deps	7.0.8	MIT OR Apache-2.0	build	https://github.com/gdesmott/system-deps
+system-deps	9.0.1	MIT OR Apache-2.0	build	https://github.com/gdesmott/system-deps
+target-lexicon	0.13.5	Apache-2.0 WITH LLVM-exception	build	https://github.com/bytecodealliance/target-lexicon
+thiserror	2.0.21	MIT OR Apache-2.0	carried	https://github.com/dtolnay/thiserror
+thiserror-impl	2.0.21	MIT OR Apache-2.0	build	https://github.com/dtolnay/thiserror
+time	0.3.55	MIT OR Apache-2.0	carried	https://github.com/time-rs/time
+time-core	0.1.9	MIT OR Apache-2.0	carried	https://github.com/time-rs/time
+time-macros	0.2.32	MIT OR Apache-2.0	build	https://github.com/time-rs/time
+tinystr	0.8.5	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+tinyvec	1.13.3	Zlib OR Apache-2.0 OR MIT	carried	https://github.com/Lokathor/tinyvec
+toml	1.2.3+spec-1.1.0	MIT OR Apache-2.0	build	https://github.com/toml-rs/toml
+toml_datetime	1.1.3+spec-1.1.0	MIT OR Apache-2.0	build	https://github.com/toml-rs/toml
+toml_edit	0.25.22+spec-1.1.0	MIT OR Apache-2.0	build	https://github.com/toml-rs/toml
+toml_parser	1.1.7+spec-1.1.0	MIT OR Apache-2.0	build	https://github.com/toml-rs/toml
+toml_writer	1.2.0+spec-1.1.0	MIT OR Apache-2.0	build	https://github.com/toml-rs/toml
+typenum	1.20.1	MIT OR Apache-2.0	carried	https://github.com/paholg/typenum
+unicase	2.10.0	MIT OR Apache-2.0	carried	https://github.com/seanmonstar/unicase
+unicode-ident	1.0.27	(MIT OR Apache-2.0) AND Unicode-3.0	build	https://github.com/dtolnay/unicode-ident
+untrusted	0.9.0	ISC	carried	https://github.com/briansmith/untrusted
+url	2.5.9	MIT OR Apache-2.0	carried	https://github.com/servo/rust-url
+utf8_iter	1.1.0	Apache-2.0 OR MIT	carried	https://github.com/hsivonen/utf8_iter
+utf_types	1.0.0	Apache-2.0 OR MIT	carried	https://github.com/hsivonen/utf_types
+uuid	1.30.0	Apache-2.0 OR MIT	carried	https://github.com/uuid-rs/uuid
+version-compare	0.2.2	MIT	build	https://gitlab.com/timvisee/version-compare
+wayland-backend	0.3.17	MIT	carried	https://github.com/smithay/wayland-rs
+wayland-protocols	0.32.13	MIT	carried	https://github.com/smithay/wayland-rs
+wayland-scanner	0.31.11	MIT	build	https://github.com/smithay/wayland-rs
+wayland-server	0.31.14	MIT	carried	https://github.com/smithay/wayland-rs
+wayland-sys	0.31.11	MIT	carried	https://github.com/smithay/wayland-rs
+webkit6	0.6.1	MIT	carried	https://gitlab.gnome.org/World/Rust/webkit6-rs
+webkit6-sys	0.6.0	MIT	carried	https://gitlab.gnome.org/World/Rust/webkit6-rs
+winnow	1.0.5	MIT	build	https://github.com/winnow-rs/winnow
+writeable	0.6.4	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+x509-parser	0.18.1	MIT OR Apache-2.0	carried	https://github.com/rusticata/x509-parser.git
+yasna	0.6.0	MIT OR Apache-2.0	carried	https://github.com/qnighy/yasna.rs
+yoke	0.8.4	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+yoke-derive	0.8.4	Unicode-3.0	build	https://github.com/unicode-org/icu4x
+zerofrom	0.1.8	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+zerofrom-derive	0.1.8	Unicode-3.0	build	https://github.com/unicode-org/icu4x
+zeroize	1.9.2	Apache-2.0 OR MIT	carried	https://github.com/RustCrypto/utils
+zerotrie	0.2.5	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+zerovec	0.11.9	Unicode-3.0	carried	https://github.com/unicode-org/icu4x
+zerovec-derive	0.11.7	Unicode-3.0	build	https://github.com/unicode-org/icu4x
+zmij	1.0.23	MIT	carried	https://github.com/dtolnay/zmij
