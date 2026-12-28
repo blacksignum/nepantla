@@ -10,6 +10,4 @@
 
 <hr>
 
-<p align="center">Nepantla may support other web engines in the future.</p>
-
 <p align="center">Licensed under <code>GPL-3.0-only</code>. Third-party components retain their respective licenses.</p>
