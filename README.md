@@ -1,4 +1,6 @@
-<h1 align="center">Nepantla</h1>
+<h1 align="center">
+  <img src="./nepantla.svg" alt="Nepantla" width="552">
+</h1>
 
 <p align="center">Nepantla is an open-source compatibility layer that allows Android applications to render web content through WebKitGTK without modifying their source code.</p>
 

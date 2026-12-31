@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 552 128" width="552" height="128">
+  <defs>
+    <linearGradient id="grad-wordmark" gradientUnits="userSpaceOnUse" x1="22" y1="64" x2="530" y2="64">
+      <stop offset="0%" stop-color="#7334E8" />
+      <stop offset="26%" stop-color="#236EF7" />
+      <stop offset="46%" stop-color="#1294FF" />
+      <stop offset="56%" stop-color="#00D4FF" />
+      <stop offset="78%" stop-color="#3DDC84" />
+      <stop offset="100%" stop-color="#15A863" />
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke="url(#grad-wordmark)" stroke-width="11">
+    <path d="M 28 38.5 L 28 97.5" />
+    <path d="M 46 44.83 A 22 22 0 0 1 74 66 L 74 97.5" />
+    <path stroke-linejoin="round" d="M 101 68 L 149 68 A 24 24 0 1 0 143.4 83.4" />
+    <circle cx="200" cy="68" r="24" />
+    <path d="M 176 38.5 L 176 116" />
+    <circle cx="275" cy="68" r="24" />
+    <path d="M 299 38.5 L 299 97.5" />
+    <path d="M 326 38.5 L 326 97.5" />
+    <path d="M 344 44.83 A 22 22 0 0 1 372 66 L 372 97.5" />
+    <path d="M 406 20 L 406 78 A 14 14 0 0 0 420 92 L 427 92" />
+    <path d="M 394 44 L 427 44" />
+    <path d="M 448 16 L 448 97.5" />
+    <circle cx="499" cy="68" r="24" />
+    <path d="M 523 38.5 L 523 97.5" />
+  </g>
+</svg>
