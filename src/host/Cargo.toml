@@ -5,5 +5,8 @@
 members = ["broker", "compositor", "link", "rtc", "rtc-sound", "worker"]
 resolver = "3"
 
+[workspace.package]
+version = "0.1.0"
+
 [profile.release]
 debug = 1

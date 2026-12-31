@@ -9,6 +9,7 @@ import android.content.res.AssetManager;
 import android.content.res.Resources;
 import android.content.res.XmlResourceParser;
 import android.net.http.X509TrustManagerExtensions;
+import android.os.StrictMode;
 import android.util.Log;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -98,11 +99,14 @@ final class Trust {
 
     static synchronized boolean guarded() {
         if (guarded == null) {
+            StrictMode.ThreadPolicy rules = StrictMode.allowThreadDiskReads();
             try {
                 guarded = !manager().getClass().getName().equals(STOCK) || strict(NetLink.INSTANCE.app());
             } catch (GeneralSecurityException | IOException | XmlPullParserException | RuntimeException e) {
                 Log.w(Factory.TAG, "network security configuration not read, every server is judged: " + e.getClass().getSimpleName());
                 guarded = true;
+            } finally {
+                StrictMode.setThreadPolicy(rules);
             }
         }
         return guarded;

@@ -95,6 +95,7 @@ pub struct Media {
     rate_at: Option<Instant>,
     rtt: u64,
     cursor: usize,
+    first_audio: Option<u64>,
     pub wake: Option<Instant>,
 }
 
@@ -103,7 +104,7 @@ impl Media {
         let mut b = [0; 4];
         crate::random(&mut b);
         Self { inbox: Inbox::default(), streams: BTreeMap::new(), history: History::default(), retries: VecDeque::new(), next: None,
-            report: None, anchor: None, local: u32::from_ne_bytes(b)|1, estimate: START, remb: None, rate_at: None, rtt: 60, cursor: 0, wake: None }
+            report: None, anchor: None, local: u32::from_ne_bytes(b)|1, estimate: START, remb: None, rate_at: None, rtt: 60, cursor: 0, first_audio: None, wake: None }
     }
 
     pub fn weight(&self) -> usize {
@@ -191,6 +192,8 @@ impl Media {
         let (stamp, flags, pt) = (f.get_u64_le(), f.get_u32_le(), f.get_u32_le());
         let Some(s) = self.streams.get_mut(&t).filter(|s|s.direction.send) else { return };
         let c = &s.codecs[0];
+        // A delayed encoder can send old audio after the call connects.
+        if c.format == Format::Audio && self.first_audio.is_none_or(|first| stamp < first) { return; }
         if (128..255).contains(&((flags>>16)&255)) || flags & 0xff00_00fc != 0 || pt != 0 && pt != u32::from(c.pt) || stamp>9_007_199_254_740_991 { return; }
         let i = ((flags>>8)&255) as usize;
         let Some(l) = s.tx.get_mut(i) else { return };
@@ -302,6 +305,8 @@ impl Media {
 
     pub fn drive(&mut self, rtc: &mut RTCPeerConnection, now: Instant, up: bool, pc: u32, cname: &str, out: &mut Out) {
         self.wake = None;
+        // The page dates each 20 ms block by its end. Skip the block that straddles the first connection too.
+        if up && self.first_audio.is_none() { self.first_audio = Some(unix_us(ntp()) + 20_000); }
         for msg in self.inbox.take() {
             for a in &msg.message.attributes {
                 if let Attribute::TargetBitrateChanged { bits_per_second: b } = a && b.is_finite() {

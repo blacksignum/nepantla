@@ -23,6 +23,8 @@ const TOKEN: usize = 32;
 const NAME: usize = 480;
 const HELLO: usize = 4 + TOKEN + NAME;
 const OLD: &str = "old";
+const DOUBT: &str = "doubt";
+const RENEWED: &str = "renewed";
 const HELLO_TIME: Duration = Duration::from_secs(5);
 const VIEW: usize = 0;
 const COOKIES: usize = 1;
@@ -53,7 +55,6 @@ const TRIMS: u32 = 3;
 const LATES: u32 = 3;
 const GROWTH: u64 = 16 << 20;
 const NEW: Duration = Duration::from_secs(60);
-const LATE_REPORT: Duration = Duration::from_secs(10);
 const ERASE_SOON: Duration = Duration::from_secs(30);
 const ERASE_LATER: Duration = Duration::from_secs(3600);
 
@@ -156,8 +157,8 @@ struct Profile {
     failures: u32,
     not_before: Instant,
     replaced: bool,
-    born: Option<Instant>,
-    maker: Option<Process>,
+    users: Vec<Process>,
+    seen: Option<Duration>,
     job: Option<Job>,
     used: u64,
     measure: Instant,
@@ -192,7 +193,6 @@ struct Broker {
     profiles: Vec<Profile>,
     guests: Vec<Guest>,
     replaced: HashSet<(u32, String)>,
-    renewed: HashMap<(u32, String), Instant>,
     told: HashMap<(u32, String), SystemTime>,
     refusals: Pace,
     fresh: Pace,
@@ -206,10 +206,19 @@ struct Broker {
     ending: bool,
 }
 
-fn uptime() -> Duration {
+fn clock(kind: libc::clockid_t) -> Duration {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    unsafe { libc::clock_gettime(kind, &mut t) };
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+fn uptime() -> Duration {
+    clock(libc::CLOCK_MONOTONIC)
+}
+
+/// Goes on while the computer sleeps, as the age of a report does.
+fn since_boot() -> Duration {
+    clock(libc::CLOCK_BOOTTIME)
 }
 
 fn option<T>(fd: &OwnedFd, name: i32, mut value: T) -> io::Result<T> {
@@ -237,6 +246,12 @@ fn follow() -> Option<Follow> {
         log!("apps' processes cannot be followed on this Linux");
     }
     found
+}
+
+/// Keeps those that still run, and adds one more.
+fn follow_also(all: &mut Vec<Process>, one: Option<Process>) {
+    all.retain(|p| !p.over());
+    all.extend(one.filter(|o| all.len() < MAX_FOLLOWED && all.iter().all(|p| p.pid != o.pid)));
 }
 
 impl Process {
@@ -277,10 +292,68 @@ fn name_of(dir: &Path) -> io::Result<Option<String>> {
 }
 
 /// Does not wait for the disk: a busy one would stop every app for many seconds.
-fn put_name(dir: &Path, name: &str) -> io::Result<()> {
-    let new = dir.join("name.new");
-    fs::write(&new, name)?;
-    fs::rename(new, dir.join("name"))
+fn put(dir: &Path, file: &str, text: &str) -> io::Result<()> {
+    let new = dir.join(format!("{file}.new"));
+    fs::write(&new, text)?;
+    fs::rename(new, dir.join(file))
+}
+
+/// Marks a folder that this report of cleared data kept without knowing that it is newer. The app using it again removes the mark.
+fn doubt(dir: &Path, when: SystemTime) -> bool {
+    let done = put(dir, DOUBT, &stamp(when));
+    if let Err(e) = &done {
+        log!("folder not marked: {e}");
+    }
+    done.is_ok()
+}
+
+/// A mark that a power cut left without content may be of any report.
+fn doubted_by(dir: &Path, when: SystemTime) -> io::Result<bool> {
+    match fs::read_to_string(dir.join(DOUBT)) {
+        Err(e) if absent(&e) => Ok(false),
+        mark => mark.map(|t| t == stamp(when) || t.trim_matches('\0').is_empty()),
+    }
+}
+
+/// How old the folder was then, if it took the place of another before a report of cleared data explained why.
+fn renewed(dir: &Path, when: SystemTime) -> io::Result<Option<Duration>> {
+    match fs::metadata(dir.join(RENEWED)).and_then(|m| m.modified()) {
+        Err(e) if absent(&e) => Ok(None),
+        made => made.map(|made| when.duration_since(made).ok()),
+    }
+}
+
+fn stamp(when: SystemTime) -> String {
+    when.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis().to_string()
+}
+
+/// No report up to now is about this folder.
+fn date(dir: &Path) -> bool {
+    let done = fs::File::options().write(true).open(dir.join("name")).and_then(|f| f.set_modified(SystemTime::now()));
+    if let Err(e) = &done {
+        log!("folder not dated: {e}");
+    }
+    done.is_ok()
+}
+
+/// The app showed the secret after the clearing. Tells whether a report had left the folder in doubt.
+fn trust(dir: &Path) -> bool {
+    if !doubted(dir) || !date(dir) {
+        return false;
+    }
+    let done = fs::remove_file(dir.join(DOUBT));
+    if let Err(e) = &done {
+        log!("mark of the folder not removed: {e}");
+    }
+    done.is_ok()
+}
+
+fn doubted(dir: &Path) -> bool {
+    dir.join(DOUBT).exists()
+}
+
+fn of_package(dir: &Path, name: &str) -> bool {
+    name_of(dir).is_ok_and(|n| n.is_some_and(|n| packages::package(&n) == packages::package(name)))
 }
 
 fn gone(path: &Path) -> bool {
@@ -482,8 +555,7 @@ impl Running {
 
     fn belongs(&mut self, to: Option<Process>) {
         self.owned = true;
-        let Some(p) = to.filter(|p| self.owners.len() < MAX_FOLLOWED && self.owners.iter().all(|o| o.pid != p.pid)) else { return };
-        self.owners.push(p);
+        follow_also(&mut self.owners, to);
     }
 
     fn left(&mut self) -> bool {
@@ -812,10 +884,22 @@ impl Broker {
         }
         let i = match self.profiles.iter().position(|p| p.uid == uid && p.token == token) {
             Some(i) => i,
-            None => self.load(uid, token, name, caller.from.as_ref()).map_err(|e| e.to_string())?,
+            None => self.load(uid, token, name).map_err(|e| e.to_string())?,
         };
         if self.profiles[i].name != name {
             return Err("the data belongs to another app".into());
+        }
+        // One that ended may have asked before the clearing.
+        if caller.from.as_ref().map_or(self.config.follows.is_none(), |p| !p.over()) {
+            let dir = self.profiles[i].dir(&self.config.apps);
+            // The app is back after a report, so the next one is of another clearing.
+            if trust(&dir) {
+                for d in folders(&self.config.apps.join(uid.to_string())).iter().filter(|d| of_package(d, name)) {
+                    let _ = fs::remove_file(d.join(RENEWED));
+                }
+            }
+            follow_also(&mut self.profiles[i].users, caller.from.as_ref().and_then(Process::copy));
+            self.profiles[i].seen = Some(since_boot());
         }
         let open = self.profiles.iter().filter(|p| p.uid == uid && p.open()).count();
         let p = &mut self.profiles[i];
@@ -831,7 +915,7 @@ impl Broker {
         self.packages.as_ref().and_then(Packages::read)
     }
 
-    fn load(&mut self, uid: u32, token: String, name: &str, from: Option<&Process>) -> io::Result<usize> {
+    fn load(&mut self, uid: u32, token: String, name: &str) -> io::Result<usize> {
         let all = self.config.apps.join(uid.to_string());
         let dir = all.join(&token);
         let known = match name_of(&dir) {
@@ -840,22 +924,18 @@ impl Broker {
             Err(e) if e.kind() == io::ErrorKind::InvalidData && self.installed().is_some_and(|l| l.only(uid, name)) => None,
             known => known?,
         };
-        let mut born = None;
         if known.is_none() {
             if self.fresh.count(uid) > MAX_FRESH {
                 return Err(io::Error::other("too many new kinds of data at once"));
             }
             let others: Vec<PathBuf> = listed(&all)?.into_iter().filter(|d| *d != dir).collect();
-            let (old, kept): (Vec<_>, Vec<_>) = others.into_iter().partition(|d| name_of(d).is_ok_and(|n| n.is_none_or(|n| n == name)));
-            let now = Instant::now();
-            born = Some(now);
-            let reported = |d: &PathBuf| self.profiles.iter().any(|p| p.uid == uid && p.replaced && d.ends_with(&p.token));
-            if !old.iter().all(reported) {
-                let first = self.renewed.entry((uid, packages::package(name).to_owned())).or_insert(now);
-                if first.elapsed() >= self.config.new {
-                    *first = now;
-                }
+            let (mut old, mut kept): (Vec<_>, Vec<_>) = others.into_iter().partition(|d| name_of(d).is_ok_and(|n| n.is_none_or(|n| n == name)));
+            // The secret of a folder in doubt is gone: the report was of a newer clearing, which took the app's other secrets too.
+            if old.iter().any(|d| doubted(d)) {
+                old.extend(kept.extract_if(.., |d| doubted(d) && of_package(d, name)));
             }
+            let reported = |d: &PathBuf| self.profiles.iter().any(|p| p.uid == uid && p.replaced && d.ends_with(&p.token));
+            let renewal = !old.iter().all(reported) || kept.iter().any(|d| d.join(RENEWED).exists() && of_package(d, name));
             for d in old {
                 self.replace(uid, &d);
             }
@@ -863,7 +943,10 @@ impl Broker {
                 return Err(io::Error::other("too many kinds of data"));
             }
             private_dir(&dir.join("data"))?;
-            put_name(&dir, name)?;
+            if renewal {
+                put(&dir, RENEWED, "")?;
+            }
+            put(&dir, "name", name)?;
             detail!("app {uid}: new data folder");
         }
         self.profiles.push(Profile {
@@ -875,8 +958,8 @@ impl Broker {
             failures: 0,
             not_before: Instant::now(),
             replaced: false,
-            born,
-            maker: born.and(from).and_then(Process::copy),
+            users: Vec::new(),
+            seen: None,
             job: None,
             used: 0,
             measure: Instant::now(),
@@ -905,14 +988,14 @@ impl Broker {
         if !list.has(who, PROVIDER) {
             return Err("only the WebView package reports cleared data".into());
         }
-        let (key, late) = ((uid, package.to_owned()), when.elapsed().unwrap_or_default());
+        let (key, now, late) = ((uid, package.to_owned()), since_boot(), when.elapsed().unwrap_or_default());
         if self.told.get(&key) == Some(&when) {
             return Ok(true);
         }
-        // The app may have opened pages again before this report arrived. Clearing its data ends the app, so a folder
-        // made since then stays if its maker still runs. If not, only for a short time: it may hold what the app had
-        // before its data was cleared once more.
-        let since = self.renewed.get(&key).copied();
+        // The app may have opened pages again before this report arrived. Android ends the app before it clears the data and
+        // reports only then, so a process alive now is newer than the clearing. Without one, a new folder stays in doubt for as
+        // long as the report may take: it may hold what the app had before its data was cleared once more. Several reports may
+        // be late, so only the app coming back after one of them makes the next one count as another clearing.
         let mut done = true;
         for dir in listed(&self.config.apps.join(uid.to_string())).map_err(|e| format!("data not read: {e}"))? {
             let made = match name_of(&dir) {
@@ -931,15 +1014,23 @@ impl Broker {
                 continue;
             };
             let own = self.profiles.iter().find(|p| p.uid == uid && dir.ends_with(&p.token));
-            let renewed = own.is_some_and(|p| {
-                let alive = p.maker.as_ref().is_some_and(|m| !m.over());
-                since.zip(p.born).is_some_and(|(s, b)| b >= s && (alive || b.elapsed() < LATE_REPORT + late))
-            });
-            if made > when || renewed {
+            let alive = own.is_some_and(|p| !p.replaced && p.users.iter().any(|u| !u.over()));
+            let used = own.is_some_and(|p| !p.replaced && (p.in_use() || alive));
+            let shown = own.is_some_and(|p| !p.replaced && p.seen.is_some_and(|s| now - s < late));
+            let (Ok(renewed), Ok(doubted)) = (renewed(&dir, when), doubted_by(&dir, when)) else {
+                done = false;
+                continue;
+            };
+            let renewed = renewed.is_some_and(|age| alive || age < self.config.new);
+            if renewed && alive {
+                done &= date(&dir);
                 continue;
             }
-            if own.is_some_and(|p| !p.replaced && p.in_use()) {
-                done = false;
+            if made > when || shown {
+                continue;
+            }
+            if used || renewed || doubted {
+                done &= doubt(&dir, when) && !used;
                 continue;
             }
             self.remove(uid, &dir);
@@ -947,7 +1038,6 @@ impl Broker {
         }
         if done {
             detail!("app {uid}: data cleared on Android");
-            self.renewed.remove(&key);
             self.told.insert(key, when);
         }
         Ok(done)
@@ -1193,7 +1283,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     });
     let plugins = Plugins::new(&config.command, &config.apps);
-    let mut b = Broker { config, packages, plugins, sweep: true, stopped: Vec::new(), profiles: Vec::new(), guests: Vec::new(), replaced: HashSet::new(), renewed: HashMap::new(), told: HashMap::new(), refusals: Pace::default(), fresh: Pace::default(), eraser, copies_at: Some(Instant::now()), copies_stay: false, ending: false };
+    let mut b = Broker { config, packages, plugins, sweep: true, stopped: Vec::new(), profiles: Vec::new(), guests: Vec::new(), replaced: HashSet::new(), told: HashMap::new(), refusals: Pace::default(), fresh: Pace::default(), eraser, copies_at: Some(Instant::now()), copies_stay: false, ending: false };
     loop {
         b.turn();
         if b.ending && b.profiles.iter().all(|p| p.running.is_none()) {
@@ -1272,7 +1362,7 @@ mod tests {
         private_dir(&dir).unwrap();
         let kind = |r: io::Result<Option<String>>| r.map_err(|e| e.kind());
         assert_eq!(kind(name_of(&dir)), Ok(None));
-        put_name(&dir, "app.a").unwrap();
+        put(&dir, "name", "app.a").unwrap();
         assert_eq!(kind(name_of(&dir)), Ok(Some("app.a".into())));
         assert!(gone(&dir.join("name.new")));
         for (text, want) in [("", io::ErrorKind::UnexpectedEof), ("\0\0\0", io::ErrorKind::UnexpectedEof), ("app", io::ErrorKind::InvalidData)] {

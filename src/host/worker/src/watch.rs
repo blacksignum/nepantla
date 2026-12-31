@@ -108,7 +108,7 @@ fn tell(view: u32, turn: u32) {
         time.as_millis(),
         s.web.is_loading(),
         s.web.estimated_load_progress(),
-        s.retrying.get(),
+        s.retrying.pending(),
         s.answered.get(),
         decisions(view),
         news::closed(view),
@@ -122,5 +122,5 @@ fn decisions(view: u32) -> usize {
 }
 
 fn waits_for_us(s: &View) -> bool {
-    s.retrying.get() || decisions(s.id) > 0 || news::closed(s.id)
+    s.retrying.pending() || decisions(s.id) > 0 || news::closed(s.id)
 }

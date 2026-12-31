@@ -184,6 +184,29 @@ struct Kept {
     compat: Option<Vec<u8>>,
 }
 
+#[derive(Default)]
+struct Deferred(Cell<Option<u32>>);
+
+impl Deferred {
+    fn begin(&self) -> u32 {
+        let ticket = next_id();
+        self.0.set(Some(ticket));
+        ticket
+    }
+
+    fn take(&self, ticket: u32) -> bool {
+        self.0.get() == Some(ticket) && self.0.take().is_some()
+    }
+
+    fn cancel(&self) {
+        self.0.set(None);
+    }
+
+    fn pending(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
 struct View {
     id: u32,
     win: gtk::Window,
@@ -201,7 +224,7 @@ struct View {
     history: RefCell<history::History>,
     reloading: Cell<u32>,
     framed: RefCell<Option<(String, u32, bool)>>,
-    unasked: RefCell<Option<(String, u32)>>,
+    unasked: RefCell<Option<(u32, String, u32)>>,
     crash: Cell<bool>,
     ready: Cell<bool>,
     born: Cell<bool>,
@@ -214,7 +237,8 @@ struct View {
     posting: Cell<bool>,
     posted: Cell<bool>,
     retries: Cell<u32>,
-    retrying: Cell<bool>,
+    retrying: Deferred,
+    fragment: Deferred,
     away: Cell<u32>,
     overtaken: Cell<u32>,
     held: RefCell<Option<String>>,
@@ -261,7 +285,8 @@ fn connected() -> bool {
 
 fn leaves(s: &View) {
     s.posting.set(false);
-    s.retrying.set(false);
+    s.retrying.cancel();
+    s.fragment.cancel();
     s.held.take();
     if s.away.replace(0) > 0 {
         history::leave(s, false);
@@ -288,7 +313,8 @@ fn navigating(s: &View) {
 }
 
 fn overtakes(s: &View) {
-    s.retrying.set(false);
+    s.retrying.cancel();
+    s.fragment.cancel();
     s.overtaken.set(s.overtaken.get() + s.reloading.replace(0));
 }
 
@@ -302,7 +328,7 @@ fn finish_failed(s: &View) {
     emit(EV_COMMITTED, s.id, back, fwd, &failed);
 }
 
-fn app_load(s: &View, uri: &str) {
+fn app_load(s: &View, uri: &str, app_only: bool) {
     overtakes(s);
     {
         let mut q = s.app_loads.borrow_mut();
@@ -315,7 +341,7 @@ fn app_load(s: &View, uri: &str) {
     s.first.take();
     navigating(s);
     s.going.replace(Some(uri.to_owned()));
-    supply::goes(s.id, uri);
+    supply::goes(s.id, uri, app_only);
     if supply::asks(s) {
         schemes::learn(uri);
     }
@@ -344,15 +370,14 @@ fn normal(uri: &str) -> String {
     let Ok(u) = glib::Uri::parse(&uri, flags) else { return uri };
     let host = u.host().map(|h| h.to_lowercase());
     let (query, fragment) = (u.query(), u.fragment());
-    let port = if u.port() > 0 { u.port() } else { -1 };
+    let port = u.port();
     let user = u.userinfo();
     glib::Uri::join(flags, Some(&u.scheme()), user.as_deref(), host.as_deref(), port, &u.path(), query.as_deref(), fragment.as_deref())
         .to_string()
 }
 
 fn same_uri(a: &str, b: &str) -> bool {
-    let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
-    same(a, b) || (a.len() < 8192 && b.len() < 8192 && same(&normal(a), &normal(b))) || (is_data(a) && is_data(b) && plain(a) == plain(b))
+    a == b || (a.len() < 8192 && b.len() < 8192 && normal(a) == normal(b)) || (is_data(a) && is_data(b) && plain(a) == plain(b))
 }
 
 fn is_data(url: &str) -> bool {
@@ -382,7 +407,7 @@ fn plain(uri: &str) -> Vec<u8> {
         }
         i += n;
     }
-    let end = out.iter().rposition(|&c| c > b' ' && c != b'/').map_or(0, |e| e + 1);
+    let end = out.iter().rposition(|&c| c > b' ').map_or(0, |e| e + 1);
     let start = out[..end].iter().position(|&c| c > b' ').unwrap_or(end);
     out.truncate(end);
     out.drain(..start);
@@ -546,7 +571,7 @@ fn resolve(id: u32, allow: bool) {
             }
         }
         Pending::NewWindow(uri) if allow => {
-            app_load(&s, &uri);
+            app_load(&s, &uri, false);
             s.web.load_uri(&uri);
         }
         Pending::Started if !allow => s.web.stop_loading(),
@@ -554,7 +579,7 @@ fn resolve(id: u32, allow: bool) {
             log!("view {view} no longer has an opener, continues in a page of its own");
             replace(&s, webkit6::WebView::new(), false);
             if let Some(s) = find(view) {
-                app_load(&s, &uri);
+                app_load(&s, &uri, false);
                 s.web.load_uri(&uri);
             }
         }
@@ -588,7 +613,7 @@ fn decide(view: u32, web: &webkit6::WebView, d: &webkit6::PolicyDecision, t: Pol
         }
         let disposition = text(answer.http_headers().and_then(|h| h.one("Content-Disposition")));
         if r.is_mime_type_supported() && !disposition.trim_start().to_ascii_lowercase().starts_with("attachment") {
-            let Some((uri, flags)) = source(view, web).and_then(|s| s.unasked.take()) else { return false };
+            let Some((_, uri, flags)) = source(view, web).and_then(|s| s.unasked.take()) else { return false };
             ask(view, Pending::Decision(d.clone(), true, String::new()), flags, &uri);
             return true;
         }
@@ -763,7 +788,7 @@ fn place(s: &View, d: webkit6::PolicyDecision, flags: u32, uri: String, post: bo
             d.ignore();
         } else {
             s.going.replace(Some(uri.clone()));
-            supply::goes(s.id, &uri);
+            supply::goes(s.id, &uri, false);
             ask(view, Pending::Decision(d, true, uri.clone()), flags, &uri);
         }
     });
@@ -779,12 +804,13 @@ fn opens(uri: &str) -> bool {
 fn unasked(s: &View) {
     let Some((uri, flags, post)) = s.framed.take() else { return };
     s.posted.set(post);
-    s.unasked.replace(Some((uri, flags)));
+    let ticket = next_id();
+    s.unasked.replace(Some((ticket, uri, flags)));
     let view = s.id;
     let message = webkit6::UserMessage::new("nepantla-asked", None);
     s.web.send_message_to_page(&message, gio::Cancellable::NONE, move |r| {
         let Some(s) = find(view) else { return };
-        let Some((uri, flags)) = s.unasked.take() else { return };
+        let Some((_, uri, flags)) = s.unasked.borrow_mut().take_if(|(id, _, _)| *id == ticket) else { return };
         if r.ok().and_then(|m| m.name()).is_none_or(|n| n != "asked") {
             ask(view, Pending::Started, flags, &uri);
         }
@@ -1016,7 +1042,8 @@ fn insert(id: u32, win: gtk::Window, web: webkit6::WebView, token: String, opene
         posting: Cell::new(false),
         posted: Cell::new(false),
         retries: Cell::new(0),
-        retrying: Cell::new(false),
+        retrying: Deferred::default(),
+        fragment: Deferred::default(),
         away: Cell::new(0),
         overtaken: Cell::new(0),
         held: RefCell::new(None),
@@ -1276,12 +1303,13 @@ fn stays(s: &View, uri: &str, load: &Load) -> bool {
 fn within(s: &View, uri: String, load: Load) {
     history::expect(s, &uri, None);
     let id = s.id;
+    let ticket = s.fragment.begin();
     let message = webkit6::UserMessage::new("nepantla-within", None);
     s.web.send_message_to_page(&message, gio::Cancellable::NONE, move |r| {
+        let Some(s) = find(id).filter(|s| s.fragment.take(ticket)) else { return };
         if r.is_ok_and(|m| m.name().is_some_and(|n| n == "went")) {
             return;
         }
-        let Some(s) = find(id) else { return };
         log!("view {id} did not go to the part, loading");
         history::stopped(&s);
         traffic::load(&s, &uri, &load);
@@ -1354,6 +1382,8 @@ fn perform(view: u32, c: Command) {
     let web = s.web.clone();
     match c {
         Command::Load(url, load) => {
+            s.retrying.cancel();
+            s.fragment.cancel();
             if s.next.replace(Some((url, load))).is_none() {
                 glib::timeout_add_local_once(LOAD_WAIT, move || {
                     if let Some(s) = find(view) {
@@ -1380,7 +1410,7 @@ fn perform(view: u32, c: Command) {
                     let lost = s.lost.take();
                     if let Some(uri) = lost {
                         if !history::resume(&s) {
-                            app_load(&s, &uri);
+                            app_load(&s, &uri, false);
                             web.load_uri(&uri);
                         }
                     } else if s.away.get() > 0 {
@@ -1407,7 +1437,11 @@ fn perform(view: u32, c: Command) {
         Command::Ask(kind, a, b, bytes) => order(&s, kind, a, b, bytes),
         Command::Eval(id, replace, token, script) => {
             let message = webkit6::UserMessage::new("nepantla-eval", Some(&(id, replace as u32, token, s.first.take(), script).to_variant()));
+            let page = web.page_id();
             web.send_message_to_page(&message, gio::Cancellable::NONE, move |r| {
+                if r.as_ref().is_err_and(|e| e.matches(gio::IOErrorEnum::Cancelled)) && news::waits(page, view, id) {
+                    return;
+                }
                 let state = r.as_ref().ok().and_then(|m| m.name()).map(|n| n.to_string()).unwrap_or_default();
                 if state != "sent" {
                     log!("view {view} eval {id} lost: {}", r.err().map_or(state, |e| coded(&e)));
@@ -1597,6 +1631,7 @@ fn extension(control: &str) {
         context.add_path_to_sandbox(&dir, true);
     }
     schemes::start(&context);
+    news::start(&context);
     mixed::start();
     filters::start();
     let key = sw::key();
@@ -1685,27 +1720,32 @@ fn connect_events(id: u32, view: &webkit6::WebView) {
             traffic::done(&s);
         }
     });
-    view.connect_load_failed(move |v, _, uri, e| {
+    view.connect_load_failed(move |v, stage, uri, e| {
         let Some(s) = source(id, v) else { return false };
         watch::ended(id);
         let lost = e.matches(gio::IOErrorEnum::Cancelled);
         let nowhere = uri.starts_with("nepantla-none:");
-        if supply::fact(uri).is_some_and(|f| f.dropped) {
+        if supply::fact(id, uri).is_some_and(|f| f.dropped) {
             s.posting.set(false);
-            supply::settle(uri);
+            supply::settle(id, uri);
             traffic::dropped(&s, uri);
+            return true;
+        }
+        if stage == webkit6::LoadEvent::Started && e.matches(gio::IOErrorEnum::PartialInput)
+            && traffic::retry_document(&s, uri)
+        {
             return true;
         }
         let code = match lost {
             _ if nowhere => None,
             true => Some((-6, "net::ERR_CONNECTION_FAILED".to_owned())),
-            false => traffic::explain(e, uri, s.answered.get()),
+            false => traffic::explain(id, e, uri, s.answered.get()),
         };
         s.posting.set(s.posting.get() && code.is_none());
         if code.is_some() {
             log!("view {id} load failed: {} {}", e.domain().as_str(), e.code());
         }
-        if let Some((uri, flags)) = s.unasked.take().filter(|_| code.is_some()) {
+        if let Some((_, uri, flags)) = s.unasked.take().filter(|_| code.is_some()) {
             ask(id, Pending::Started, flags, &uri);
         }
         let held = s.held.take().filter(|_| nowhere);
@@ -1849,7 +1889,7 @@ fn connect_events(id: u32, view: &webkit6::WebView) {
         r.connect_failed(move |r, e| {
             let here = from.upgrade().and_then(|v| source(id, &v)).is_some() && !text(r.uri()).starts_with("nepantla-none:");
             let uri = named(&text(r.uri())).to_owned();
-            if let Some((c, name)) = traffic::explain(e, &uri, r.response().is_some()).filter(|_| here && !supply::fact(&uri).is_some_and(|f| f.dropped || f.silent || f.own && f.failure.is_none())) {
+            if let Some((c, name)) = traffic::explain(id, e, &uri, r.response().is_some()).filter(|_| here && !supply::fact(id, &uri).is_some_and(|f| f.dropped || f.silent || f.own && f.failure.is_none())) {
                 emit(EV_RESOURCE_ERROR, id, c as u32, post as u32, &format!("{uri}\n{name}"));
             }
         });
@@ -1977,7 +2017,33 @@ fn main() -> glib::ExitCode {
         glib::timeout_add_seconds_local_once(secs, move || ml.quit());
     }
     main_loop.run();
+    for view in views() {
+        destroy(view.id);
+    }
     cookies::stop();
     log!("exit");
     glib::ExitCode::SUCCESS
+}
+
+#[test]
+fn only_the_root_slash_is_optional() {
+    assert!(same_uri("https://example.org", "https://example.org/"));
+    assert!(!same_uri("https://example.org:0/", "https://example.org/"));
+    assert!(!same_uri("data:text/plain,a/", "data:text/plain,a"));
+    for tail in ["/article", "/?path=a", "/#section", "/"] {
+        let url = format!("https://example.org{tail}");
+        assert!(!same_uri(&url, &format!("{url}/")), "{tail}");
+    }
+}
+
+#[test]
+fn a_late_reply_cannot_take_the_next_navigation() {
+    let action = Deferred::default();
+    let first = action.begin();
+    action.cancel();
+    assert!(!action.take(first));
+    let next = action.begin();
+    assert!(!action.take(first));
+    assert!(action.take(next));
+    assert!(!action.take(next));
 }

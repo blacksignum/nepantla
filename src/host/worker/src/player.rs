@@ -56,7 +56,7 @@ fn open(client: RawFd, from: u64, url: &str) -> Result<Opened, i32> {
     let who = supply::page(page).ok_or(net::NOT_MINE)?;
     let url = url.strip_prefix(PREFIX).unwrap_or(url);
     let url = url.split('#').next().unwrap_or(url);
-    supply::settle(url);
+    supply::settle(who.view, url);
     let headers = [("Accept", "*/*".to_owned()), ("Range", format!("bytes={from}-"))].map(|(n, v)| (n.to_owned(), v));
     let (code, name) = match supply::request(&who, url, "GET", &headers, false, Some(client)) {
         Outcome::Given(g) if matches!(g.status, 200..=299) && g.from == from => {
@@ -69,7 +69,7 @@ fn open(client: RawFd, from: u64, url: &str) -> Result<Opened, i32> {
         Outcome::Failed(code, name) => (code, name),
     };
     log!("player: the app gave nothing: {name}");
-    supply::note(url, |f| f.failure = Some((code, name)));
+    supply::note(who.view, url, |f| f.failure = Some((code, name)));
     let url = url.to_owned();
     glib::MainContext::default().invoke(move || traffic::refused(who.view, &url));
     Err(net::FAILED)

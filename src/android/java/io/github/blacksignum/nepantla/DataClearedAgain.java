@@ -36,10 +36,13 @@ public final class DataClearedAgain extends JobService {
         }
     }
 
-    static synchronized void cancel(Context context, int uid, String name) {
+    static synchronized void cancel(Context context, int uid, String name, long when) {
         try {
             JobScheduler jobs = context.getSystemService(JobScheduler.class);
-            for (JobInfo job : jobs.getAllPendingJobs()) if (same(job, uid, name)) jobs.cancel(job.getId());
+            for (JobInfo job : jobs.getAllPendingJobs()) {
+                // The app may have been cleared again meanwhile.
+                if (same(job, uid, name) && job.getExtras().getLong(WHEN) == when) jobs.cancel(job.getId());
+            }
         } catch (RuntimeException e) {
             Log.w(Factory.TAG, "cleared data: later report not cancelled", e);
         }

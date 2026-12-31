@@ -74,9 +74,9 @@ pub fn host(uri: &str) -> Option<String> {
     glib::Uri::parse(uri, glib::UriFlags::ENCODED | glib::UriFlags::PARSE_RELAXED).ok()?.host().map(|h| h.to_string())
 }
 
-pub fn explain(e: &glib::Error, uri: &str, begun: bool) -> Option<(i32, String)> {
+pub fn explain(view: u32, e: &glib::Error, uri: &str, begun: bool) -> Option<(i32, String)> {
     let code = android_error(e).filter(|_| !mixed::refused(e))?;
-    if let Some((code, name)) = supply::fact(uri).and_then(|f| f.failure) {
+    if let Some((code, name)) = supply::fact(view, uri).and_then(|f| f.failure) {
         return Some((code, name.to_owned()));
     }
     if !is_http(uri) && !uri.starts_with("ws") {
@@ -131,7 +131,7 @@ pub fn answered(s: &View, r: &URIResponse, method: &str, main: bool) {
     });
     let (mime, more) = headers.content_type().unwrap_or_default();
     let charset = more.get("charset").cloned().unwrap_or_default();
-    let fact = supply::fact(&text(r.uri())).unwrap_or_default();
+    let fact = supply::fact(s.id, &text(r.uri())).unwrap_or_default();
     let charset = if fact.added { String::new() } else { charset };
     if let Some((_, kind)) = list.iter_mut().find(|(n, _)| fact.added && n.eq_ignore_ascii_case("content-type")) {
         kind.truncate(kind.rfind("; charset=").unwrap_or(kind.len()));
@@ -152,7 +152,7 @@ pub fn committed(s: &View) {
     let peer = s.web.tls_info().map(|(c, _)| c);
     let now = match peer {
         Some(c) if !net::intercepts() || !local::is_ours(&c) => bytes(&c),
-        _ if net::intercepts() => supply::certificate(&text(s.web.uri())),
+        _ if net::intercepts() => supply::certificate(s.id, &text(s.web.uri())),
         _ => Vec::new(),
     };
     if s.certificate.replace(now.clone()) != now {
@@ -344,7 +344,34 @@ pub fn forget(view: u32) {
     }
 }
 
+pub fn retry_document(s: &View, uri: &str) -> bool {
+    if s.retries.get() != 0 || !s.asked_by_app.get() || s.posted.get() || s.next.borrow().is_some()
+        || !s.last.borrow().as_ref().is_some_and(|(u, l)| same_uri(u, uri) && matches!(l, Load::Address | Load::Request { post: None, .. }))
+        || !supply::asks(s) || !supply::may_retry(s.id, uri)
+    {
+        return false;
+    }
+    s.retries.set(1);
+    soon(s, uri, |s, uri| {
+        let last = s.last.borrow().clone();
+        if let Some((u, l @ (Load::Address | Load::Request { post: None, .. }))) = last
+            && same_uri(&u, uri) && s.next.borrow().is_none()
+        {
+            if supply::asks(s) {
+                load_from(s, uri, &l, true);
+            } else {
+                fail(s, uri, -1, "net::ERR_FAILED");
+            }
+        }
+    })
+}
+
 pub fn retry(s: &View, uri: &str) -> bool {
+    if s.posted.get() || s.next.borrow().is_some()
+        || s.asked_by_app.get() && s.last.borrow().as_ref().is_some_and(|(_, load)| matches!(load, Load::Request { post: Some(_), .. }))
+    {
+        return false;
+    }
     if s.retries.replace(s.retries.get() + 1) >= MAX_RETRIES {
         return false;
     }
@@ -354,16 +381,16 @@ pub fn retry(s: &View, uri: &str) -> bool {
 
 pub fn give_up(s: &View, uri: &str) -> bool {
     soon(s, uri, |s, uri| {
-        let (code, name) = supply::fact(uri).and_then(|f| f.failure).unwrap_or((-1, "net::ERR_CACHE_MISS"));
+        let (code, name) = supply::fact(s.id, uri).and_then(|f| f.failure).unwrap_or((-1, "net::ERR_CACHE_MISS"));
         fail(s, uri, code, name);
     })
 }
 
 fn soon(s: &View, uri: &str, then: fn(&View, &str)) -> bool {
-    s.retrying.set(true);
+    let ticket = s.retrying.begin();
     let (view, uri) = (s.id, uri.to_owned());
     glib::idle_add_local_once(move || {
-        if let Some(s) = find(view).filter(|s| s.retrying.replace(false)) {
+        if let Some(s) = find(view).filter(|s| s.retrying.take(ticket) && s.next.borrow().is_none()) {
             then(&s, &uri);
         }
     });
@@ -381,9 +408,13 @@ fn again(s: &View, uri: &str) {
 }
 
 pub fn load(s: &View, uri: &str, l: &Load) {
+    load_from(s, uri, l, false);
+}
+
+fn load_from(s: &View, uri: &str, l: &Load, app_only: bool) {
     done(s);
     let from = s.last.borrow().as_ref().map(|(u, _)| u.clone()).filter(|u| s.asked_by_app.get() && !same_uri(u, uri));
-    app_load(s, uri);
+    app_load(s, uri, app_only);
     history::expect(s, uri, from.map(|u| normal(&u)));
     s.asked_by_app.set(true);
     match l {
@@ -776,7 +807,7 @@ impl Wipe {
 
 pub fn refused(id: u32, uri: &str) {
     if find(id).is_some_and(|s| !s.web.uri().is_some_and(|u| same_uri(&u, uri))) {
-        let (code, name) = supply::fact(uri).and_then(|f| f.failure).unwrap_or((-1, "net::ERR_CACHE_MISS"));
+        let (code, name) = supply::fact(id, uri).and_then(|f| f.failure).unwrap_or((-1, "net::ERR_CACHE_MISS"));
         emit(crate::EV_RESOURCE_ERROR, id, code as u32, 0, &format!("{uri}\n{name}"));
     }
 }

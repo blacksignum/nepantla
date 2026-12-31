@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 use std::sync::mpsc::channel;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::glib;
 use webkit6::prelude::*;
@@ -75,12 +75,19 @@ pub enum Outcome {
     Failed(i32, &'static str),
 }
 
+struct Destination {
+    uri: String,
+    interrupted: bool,
+    app_only: bool,
+}
+
 static GIVEN: LazyLock<Mutex<HashMap<u32, String>>> = LazyLock::new(Mutex::default);
-static GOING: LazyLock<Mutex<HashMap<u32, String>>> = LazyLock::new(Mutex::default);
+static GOING: LazyLock<Mutex<HashMap<u32, Destination>>> = LazyLock::new(Mutex::default);
 static PAGES: LazyLock<Mutex<HashMap<u64, Who>>> = LazyLock::new(Mutex::default);
 static RETIRED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 static CERTIFICATES: LazyLock<Mutex<HashMap<(String, u16), Vec<u8>>>> = LazyLock::new(Mutex::default);
-static FACTS: LazyLock<Mutex<HashMap<String, Fact>>> = LazyLock::new(Mutex::default);
+type Replies = HashMap<(u32, String), (Instant, Fact)>;
+static FACTS: LazyLock<Mutex<Replies>> = LazyLock::new(Mutex::default);
 
 thread_local! {
     static BEGAN: Cell<u32> = const { Cell::new(0) };
@@ -94,28 +101,34 @@ fn plain(uri: &str) -> String {
     uri.split('#').next().unwrap_or_default().to_owned()
 }
 
-pub fn fact(uri: &str) -> Option<Fact> {
-    lock(&FACTS).get(&plain(uri)).cloned()
+pub fn fact(view: u32, uri: &str) -> Option<Fact> {
+    lock(&FACTS).get(&(view, plain(uri))).map(|(_, f)| f.clone())
 }
 
-pub fn note(uri: &str, change: impl FnOnce(&mut Fact)) {
+pub fn note(view: u32, uri: &str, change: impl FnOnce(&mut Fact)) {
     let mut facts = lock(&FACTS);
-    if facts.len() >= MAX_FACTS {
-        facts.clear();
+    let key = (view, plain(uri));
+    if facts.len() >= MAX_FACTS && !facts.contains_key(&key)
+        && let Some(oldest) = facts.iter().min_by_key(|(_, (time, _))| *time).map(|(k, _)| k.clone())
+    {
+        facts.remove(&oldest);
     }
-    change(facts.entry(plain(uri)).or_default());
+    let now = Instant::now();
+    let (time, fact) = facts.entry(key).or_insert_with(|| (now, Fact::default()));
+    *time = now;
+    change(fact);
 }
 
-pub fn settle(uri: &str) {
-    lock(&FACTS).remove(&plain(uri));
+pub fn settle(view: u32, uri: &str) {
+    lock(&FACTS).remove(&(view, plain(uri)));
 }
 
 pub fn seen(host: &str, port: u16, certificate: Vec<u8>) {
     lock(&CERTIFICATES).insert((host.to_ascii_lowercase(), port), certificate);
 }
 
-pub fn certificate(uri: &str) -> Vec<u8> {
-    if fact(uri).is_some_and(|f| f.own) || !uri.starts_with("https:") {
+pub fn certificate(view: u32, uri: &str) -> Vec<u8> {
+    if fact(view, uri).is_some_and(|f| f.own) || !uri.starts_with("https:") {
         return Vec::new();
     }
     let Ok(u) = glib::Uri::parse(uri, glib::UriFlags::ENCODED | glib::UriFlags::PARSE_RELAXED) else { return Vec::new() };
@@ -165,11 +178,34 @@ pub fn shown(view: u32, uri: &str) -> bool {
     lock(&GIVEN).get(&view).is_some_and(|u| *u == plain(uri))
 }
 
-pub fn goes(view: u32, uri: &str) {
-    lock(&GOING).insert(view, uri.to_owned());
+pub fn goes(view: u32, uri: &str, app_only: bool) {
+    lock(&GOING).insert(view, Destination { uri: uri.to_owned(), interrupted: false, app_only });
+}
+
+fn same_resource(a: &str, b: &str) -> bool {
+    fn address(uri: &str) -> &str {
+        uri.split_once('#').map_or(uri, |(base, _)| base)
+    }
+    same_uri(address(a), address(b))
+}
+
+pub fn interrupted(view: u32, uri: &str) {
+    if let Some(d) = lock(&GOING).get_mut(&view).filter(|d| same_resource(&d.uri, uri)) {
+        d.interrupted = true;
+    }
+}
+
+pub fn may_retry(view: u32, uri: &str) -> bool {
+    lock(&GOING).get(&view).is_some_and(|d| d.interrupted && !d.app_only && same_uri(&d.uri, uri))
+}
+
+pub fn take_app_only(view: u32, uri: &str) -> bool {
+    lock(&GOING).get_mut(&view).filter(|d| d.app_only && same_resource(&d.uri, uri))
+        .is_some_and(|d| std::mem::take(&mut d.app_only))
 }
 
 pub fn gone(view: u32) {
+    lock(&FACTS).retain(|(id, _), _| *id != view);
     lock(&GOING).remove(&view);
     lock(&GIVEN).remove(&view);
     retire(view, None);
@@ -221,6 +257,10 @@ pub fn pages() -> Vec<u64> {
 
 pub fn offline(page: u64) -> bool {
     on_main(move || views().iter().any(|s| s.web.page_id() == page && traffic::offline(s))).unwrap_or(true)
+}
+
+pub fn view_offline(view: u32) -> bool {
+    on_main(move || find(view).is_some_and(|s| traffic::offline(&s))).unwrap_or(true)
 }
 
 pub fn barred(origin: &str) -> bool {
@@ -356,7 +396,7 @@ fn read(fd: OwnedFd, watch: Option<RawFd>) -> io::Result<Given> {
 }
 
 pub fn question(who: &Who, url: &str, method: &str, headers: &[(String, String)], kind: u32, watch: Option<RawFd>) -> Result<Given, i32> {
-    let whole = lock(&GOING).get(&who.view).filter(|u| kind & MAIN != 0 && plain(u) == plain(url)).cloned();
+    let whole = lock(&GOING).get(&who.view).filter(|d| kind & MAIN != 0 && plain(&d.uri) == plain(url)).map(|d| d.uri.clone());
     let url = whole.as_deref().unwrap_or(url);
     let mut payload = format!("{}\0{url}\0{method}\0", who.key).into_bytes();
     if payload.len() > MAX_ASK {
@@ -388,4 +428,54 @@ pub fn request(who: &Who, url: &str, method: &str, headers: &[(String, String)],
         Err(EMPTY) => Outcome::Failed(-1, "net::ERR_INVALID_RESPONSE"),
         Err(_) => Outcome::Failed(-1, "net::ERR_FAILED"),
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn views_keep_separate_errors_for_the_same_address() {
+        let _guard = lock(&SERIAL);
+        let uri = "https://example.org/article";
+        note(31, uri, |f| f.failure = Some((-1, "failed")));
+        note(32, uri, |f| f.phrase = Some("different".into()));
+        assert_eq!(fact(32, uri).unwrap().failure, None);
+        settle(32, uri);
+        assert_eq!(fact(31, "https://example.org/article#top").unwrap().failure, Some((-1, "failed")));
+        gone(31);
+        assert!(fact(31, uri).is_none());
+    }
+
+    #[test]
+    fn a_full_table_keeps_recent_replies_and_updates() {
+        let _guard = lock(&SERIAL);
+        for i in 0..MAX_FACTS {
+            note(33, &format!("https://example.org/{i}"), |f| f.own = true);
+        }
+        let recent = format!("https://example.org/{}", MAX_FACTS - 1);
+        note(33, &recent, |f| f.added = true);
+        note(33, "https://example.org/another", |f| f.silent = true);
+        let f = fact(33, &recent).unwrap();
+        assert!(f.own && f.added);
+        assert!(lock(&FACTS).len() <= MAX_FACTS);
+        gone(33);
+    }
+}
+
+#[test]
+fn interrupted_articles_keep_their_encoded_address() {
+    let original = "https://example.org/letter \u{e9}#top";
+    let encoded = "https://example.org/letter%20%C3%A9";
+    goes(34, original, false);
+    interrupted(34, encoded);
+    assert!(may_retry(34, &format!("{encoded}#top")));
+    assert!(!may_retry(34, &format!("{encoded}#elsewhere")));
+    goes(34, original, true);
+    assert!(!take_app_only(34, &format!("{encoded}/")));
+    assert!(take_app_only(34, encoded));
+    assert!(!take_app_only(34, encoded));
+    gone(34);
 }

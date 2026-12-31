@@ -59,7 +59,7 @@ static REGISTERING: AtomicBool = AtomicBool::new(false);
 static TURNING: AtomicUsize = AtomicUsize::new(0);
 static SCRIPTS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 static HOPS: Mutex<VecDeque<(Vec<u8>, Instant)>> = Mutex::new(VecDeque::new());
-static TURNS: Mutex<VecDeque<(Vec<u8>, Instant, Who, u32)>> = Mutex::new(VecDeque::new());
+static TURNS: Mutex<VecDeque<(Vec<u8>, Instant, Who)>> = Mutex::new(VecDeque::new());
 static SAVES: Mutex<VecDeque<(Vec<u8>, Instant)>> = Mutex::new(VecDeque::new());
 static ANNOUNCED: Mutex<VecDeque<Announced>> = Mutex::new(VecDeque::new());
 static HOME: LazyLock<PathBuf> = LazyLock::new(cookies::home);
@@ -522,18 +522,18 @@ pub fn sent_on(url: &str, asked: &Head, status: u32, location: Option<&str>) {
     }
 }
 
-pub fn turns(url: &str, who: &Who, flags: u32, status: u32, location: Option<&str>) {
+pub fn turns(url: &str, who: &Who, status: u32, location: Option<&str>) {
     if let Some(to) = next(url, status, location) {
-        keep(&TURNS, (place(&to), Instant::now(), who.clone(), flags), MAX_KNOWN);
+        keep(&TURNS, (place(&to), Instant::now(), who.clone()), MAX_KNOWN);
     }
 }
 
-pub fn turned(url: &str) -> Option<(Who, u32)> {
+pub fn turned(url: &str) -> Option<Who> {
     let mut turns = lock(&TURNS);
     turns.retain(|(_, since, ..)| since.elapsed() < TURN_TIME);
     let place = place(url);
     let i = turns.iter().position(|(p, ..)| *p == place)?;
-    turns.remove(i).map(|(_, _, who, flags)| (who, flags))
+    turns.remove(i).map(|(_, _, who)| who)
 }
 
 pub fn passed_on(url: &str, status: u32, location: Option<&str>) {

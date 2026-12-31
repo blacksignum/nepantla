@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -27,9 +27,11 @@ struct Level {
 
 struct Walk {
     erase: bool,
+    keep: HashSet<Id>,
     held: usize,
     until: Option<Instant>,
     seen: HashSet<Id>,
+    raised: u64,
     blocks: u64,
     failed: Option<io::Error>,
 }
@@ -44,7 +46,7 @@ fn id(dir: &File) -> io::Result<Id> {
 
 impl Walk {
     fn new(erase: bool, held: usize) -> Walk {
-        Walk { erase, held, until: None, seen: HashSet::new(), blocks: 0, failed: None }
+        Walk { erase, keep: HashSet::new(), held, until: None, seen: HashSet::new(), raised: 0, blocks: 0, failed: None }
     }
 
     fn note<T>(&mut self, result: io::Result<T>) -> Option<T> {
@@ -97,6 +99,27 @@ impl Walk {
         dirs
     }
 
+    /// Opening `..` below a bind mount or a Btrfs subvolume makes the kernel go through every folder above. Erasing moves what is
+    /// too deep up instead, as far as it can without leaving the subvolume.
+    fn raise(&mut self, child: &Path, top: &File) -> io::Result<OsString> {
+        if self.keep.contains(&id(&self.open(child)?)?) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let from = CString::new(child.as_os_str().as_encoded_bytes())?;
+        loop {
+            let name = OsString::from(format!("deep-{}", self.raised));
+            self.raised += 1;
+            let to = CString::new(name.as_encoded_bytes())?;
+            if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), top.as_raw_fd(), to.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+                return Ok(name);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+    }
+
     fn walk(&mut self, root: &Path) -> io::Result<()> {
         let mut here = self.open(root)?;
         let first = id(&here)?;
@@ -114,6 +137,15 @@ impl Walk {
                 break;
             }
             if let Some(name) = left.pop() {
+                if self.erase
+                    && levels.len() >= self.held
+                    && let Ok((device, _)) = id(&here)
+                    && let Some(Level { dir: Some(top), left: rest, .. }) = levels.iter_mut().find(|l| l.id.0 == device)
+                    && let Ok(name) = self.raise(&at(&here, &name), top)
+                {
+                    rest.push(name);
+                    continue;
+                }
                 let below = self.open(&at(&here, &name)).and_then(|dir| Ok((id(&here)?, dir)));
                 if let Some((id, dir)) = self.note(below) {
                     let below = self.list(&dir);
@@ -125,8 +157,8 @@ impl Walk {
             let Some(mut level) = levels.pop() else { break };
             let above = level.dir.take().map_or_else(|| self.open(&at(&here, "..")), Ok).and_then(|up| Ok((id(&up)?, up)));
             match above {
-                Ok((id, up)) if id == level.id => {
-                    if self.erase {
+                Ok((above, up)) if above == level.id => {
+                    if self.erase && !id(&here).is_ok_and(|id| self.keep.contains(&id)) {
                         self.note(fs::remove_dir(at(&up, &level.name)));
                     }
                     (here, left) = (up, level.left);
@@ -142,10 +174,20 @@ impl Walk {
     }
 }
 
-fn erase(path: &Path, keep: Option<Id>, held: usize) -> io::Result<()> {
+/// The folder and every one above it, which stay where they are.
+fn kept(path: &Path) -> io::Result<Vec<Id>> {
+    match fs::canonicalize(path) {
+        Err(e) if crate::absent(&e) => Ok(Vec::new()),
+        path => path?.ancestors().map(|p| fs::metadata(p).map(|m| (m.dev(), m.ino()))).collect(),
+    }
+}
+
+fn erase(path: &Path, keep: &[Id], held: usize) -> io::Result<()> {
     let mut walk = Walk::new(true, held);
-    walk.seen.extend(keep);
+    walk.seen.extend(keep.first());
+    walk.keep.extend(keep);
     let done = match walk.walk(path) {
+        Ok(()) if fs::symlink_metadata(path).is_ok_and(|m| walk.keep.contains(&(m.dev(), m.ino()))) => Ok(()),
         Ok(()) => fs::remove_dir(path),
         Err(e) if e.kind() == io::ErrorKind::NotADirectory => fs::remove_file(path),
         Err(e) => Err(e),
@@ -156,16 +198,16 @@ fn erase(path: &Path, keep: Option<Id>, held: usize) -> io::Result<()> {
 
 pub fn command(what: &str, mut paths: impl Iterator<Item = OsString>) -> io::Result<i32> {
     let files = crate::files_limit(true, &libc::rlimit { rlim_cur: 0, rlim_max: 0 })?.rlim_max;
-    let held = usize::try_from(files).unwrap_or(usize::MAX).saturating_sub(SPARE).min(DEEP);
+    let held = usize::try_from(files).unwrap_or(usize::MAX).saturating_sub(SPARE).clamp(1, DEEP);
     let mut walk = Walk::new(false, held);
     let (mut failed, mut late) = (None, false);
     let first = paths.next().unwrap_or_default();
     let erasing = what == "--erase";
-    let keep = if erasing { fs::symlink_metadata(&first).ok().map(|m| (m.dev(), m.ino())) } else { None };
+    let keep = if erasing { kept(first.as_ref())? } else { Vec::new() };
     let time = first.to_str().and_then(|s| s.parse().ok()).and_then(|s| Duration::try_from_secs_f64(s).ok()).filter(|t| !t.is_zero());
     for path in paths.map(PathBuf::from) {
         if erasing {
-            failed = erase(&path, keep, held).err().or(failed);
+            failed = erase(&path, &keep, held).err().or(failed);
             continue;
         }
         failed = walk.failed.take().or(failed);

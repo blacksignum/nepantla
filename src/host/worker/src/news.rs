@@ -3,6 +3,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::fs::File;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
 use gtk::{gio, glib};
@@ -35,6 +39,12 @@ struct Gate {
     waiting: VecDeque<Waiting>,
 }
 
+struct Record {
+    answered: File,
+    _open: OwnedFd,
+    waiting: Vec<(u32, u32)>,
+}
+
 #[derive(PartialEq)]
 enum Way {
     Reads,
@@ -46,6 +56,41 @@ enum Way {
 thread_local! {
     static CHANGES: Cell<u64> = const { Cell::new(0) };
     static GATES: RefCell<HashMap<u32, Gate>> = RefCell::new(HashMap::new());
+    static RECORDS: RefCell<HashMap<u64, Record>> = RefCell::new(HashMap::new());
+}
+
+pub fn start(context: &webkit6::WebContext) {
+    context.connect_user_message_received(|_, m| {
+        let Some((page, list)) = m.parameters().and_then(|p| p.get::<u64>()).zip(m.fd_list()).filter(|_| m.name().as_deref() == Some("nepantla-record")) else {
+            return false;
+        };
+        if let (Ok(answered), Ok(open)) = (list.get(0), list.get(1)) {
+            let (fd, over) = (open.as_raw_fd(), glib::ffi::G_IO_HUP | glib::ffi::G_IO_ERR);
+            RECORDS.with_borrow_mut(|r| r.insert(page, Record { answered: answered.into(), _open: open, waiting: Vec::new() }));
+            unsafe { rtc_media::g_unix_fd_add_full(glib::ffi::G_PRIORITY_DEFAULT, fd, over, closes, page as usize as *mut c_void, None) };
+        }
+        true
+    });
+}
+
+/// WebKit cancels the reply to a script when its page is left, but the old page still runs it: only its end tells which ones were lost.
+pub fn waits(page: u64, view: u32, id: u32) -> bool {
+    RECORDS.with_borrow_mut(|r| r.get_mut(&page).map(|r| r.waiting.push((view, id)))).is_some()
+}
+
+unsafe extern "C" fn closes(_: RawFd, _: u32, page: *mut c_void) -> i32 {
+    ended(page as usize as u64);
+    glib::ffi::GFALSE
+}
+
+fn ended(page: u64) {
+    let Some(r) = RECORDS.with_borrow_mut(|r| r.remove(&page)) else { return };
+    let mut last = [0; 4];
+    let last = r.answered.read_exact_at(&mut last, 0).map_or(0, |()| u32::from_ne_bytes(last));
+    for (view, id) in r.waiting.into_iter().filter(|(view, id)| *id > last && find(*view).is_some()) {
+        log!("view {view} eval {id} lost: its page ended first");
+        emit(EV_EVAL_LOST, view, id, 0, "");
+    }
 }
 
 pub fn changed() {

@@ -122,8 +122,8 @@ pub fn nothing(url: &str) -> (i32, &'static str) {
     if url.starts_with("content:") { (-1, "net::ERR_FILE_NOT_FOUND") } else { (-10, "net::ERR_UNKNOWN_URL_SCHEME") }
 }
 
-fn refuse(r: &URISchemeRequest, url: &str, code: i32, name: &'static str) {
-    supply::note(url, |f| f.failure = Some((code, name)));
+fn refuse(view: u32, r: &URISchemeRequest, url: &str, code: i32, name: &'static str) {
+    supply::note(view, url, |f| f.failure = Some((code, name)));
     r.finish_error(&mut glib::Error::new(gio::IOErrorEnum::Failed, name));
 }
 
@@ -131,14 +131,14 @@ fn asked(r: &URISchemeRequest) {
     let uri = text(r.uri());
     let url = uri.strip_prefix(PREFIX).unwrap_or(&uri).to_owned();
     let Some(s) = r.web_view().and_then(|w| views().into_iter().find(|s| s.web == w)) else {
-        return refuse(r, &url, -1, "net::ERR_FAILED");
+        return refuse(0, r, &url, -1, "net::ERR_FAILED");
     };
     let main = s.going.borrow().as_deref().is_some_and(|u| same_uri(u, &url));
     if url.starts_with("content:") && traffic::is_http(&text(s.web.uri())) && !main {
-        supply::note(&url, |f| f.dropped = true);
-        return refuse(r, &url, -1, "net::ERR_ACCESS_DENIED");
+        supply::note(s.id, &url, |f| f.dropped = true);
+        return refuse(s.id, r, &url, -1, "net::ERR_ACCESS_DENIED");
     }
-    supply::settle(&url);
+    supply::settle(s.id, &url);
     let who: Who = supply::who(&s);
     let method = r.http_method().map_or_else(|| "GET".to_owned(), |m| m.to_string());
     let mut headers = Vec::new();
@@ -158,10 +158,10 @@ fn asked(r: &URISchemeRequest) {
                 Ok(p) => {
                     if let Err(e) = finish(&r, p) {
                         log!("schemes: {}", crate::coded(&e));
-                        refuse(&r, &url, -1, "net::ERR_FAILED");
+                        refuse(who.view, &r, &url, -1, "net::ERR_FAILED");
                     }
                 }
-                Err((code, name)) => refuse(&r, &url, code, name),
+                Err((code, name)) => refuse(who.view, &r, &url, code, name),
             }
         });
     });

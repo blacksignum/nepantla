@@ -445,14 +445,22 @@ pub fn show(s: &View, page: Rc<Page>, uri: &str, at: Option<usize>) {
 }
 
 pub fn visit(s: &View, uri: &str, body: Option<&[u8]>) {
+    let fallback = || {
+        if body.is_some() {
+            crate::was_app_load(s, uri);
+            stopped(s);
+            s.posted.set(true);
+            traffic::fail(s, uri, -1, "net::ERR_FAILED");
+        } else {
+            s.web.load_uri(uri);
+        }
+    };
     let at = refresh(s);
     let notes: Vec<Note> = s.history.borrow().entries.iter().map(|e| e.note.clone()).collect();
     let same = s.web.uri().is_some_and(|u| same_uri(&u, uri));
     let kept = at.map_or(0, |at| if same { at } else { at + 1 });
     let Some(v) = state(&s.web, notes.len()) else {
-        log!("view {} body not sent, no state", s.id);
-        s.web.load_uri(uri);
-        return;
+        return fallback();
     };
     type Part = (u32, Vec<u8>, String, i64, Option<i64>, Option<f64>, String);
     let part = |b: &[u8]| -> Part { (0, b.to_vec(), String::new(), 0, None, None, String::new()) };
@@ -468,10 +476,12 @@ pub fn visit(s: &View, uri: &str, body: Option<&[u8]>) {
         leave(s, true);
     }
     arrange(&s.web, &v, items, at.unwrap_or(0));
-    go_apart(s, notes.into_iter().take(kept).collect(), at, kept, body.is_some());
+    if !go_apart(s, notes.into_iter().take(kept).collect(), at, kept, body.is_some()) {
+        fallback();
+    }
 }
 
-fn go_apart(s: &View, notes: Vec<Note>, at: Option<usize>, to: usize, posts: bool) {
+fn go_apart(s: &View, notes: Vec<Note>, at: Option<usize>, to: usize, posts: bool) -> bool {
     refresh(s);
     {
         let mut h = s.history.borrow_mut();
@@ -480,10 +490,11 @@ fn go_apart(s: &View, notes: Vec<Note>, at: Option<usize>, to: usize, posts: boo
         }
         h.current = at;
     }
-    if let Some(item) = list(&s.web).0.get(to) {
-        s.posting.set(posts);
-        s.web.go_to_back_forward_list_item(item);
-    }
+    let items = list(&s.web).0;
+    let Some(item) = items.get(to) else { return false };
+    s.posting.set(posts);
+    s.web.go_to_back_forward_list_item(item);
+    true
 }
 
 pub fn again(s: &View) {

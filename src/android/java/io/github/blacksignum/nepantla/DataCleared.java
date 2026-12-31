@@ -32,7 +32,7 @@ public final class DataCleared extends BroadcastReceiver {
             public void run() {
                 try {
                     DataClearedAgain.plan(context, uid, name, when);
-                    if (reported(uid, name, when)) DataClearedAgain.cancel(context, uid, name);
+                    if (reported(uid, name, when)) DataClearedAgain.cancel(context, uid, name, when);
                 } finally {
                     result.finish();
                 }

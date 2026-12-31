@@ -194,6 +194,7 @@ const videoWorker = post => {
   const endDecoder = r => {
     const {decoder} = r;
     r.decoder = null;
+    r.began.clear();
     if (decoder) quiet(() => decoder.close());
   };
   const hex = v => v.toString(16).padStart(2, '0');
@@ -224,6 +225,7 @@ const videoWorker = post => {
       r.mean = r.off = r.late = 0;
       r.delay = r.alone = transit;
       r.last = 0;
+      if (r.coded.splice(0).length) r.waiting = true;
     }
     if (n - r.turn > WINDOW) {
       r.base = Math.min(r.low, transit);
@@ -239,65 +241,73 @@ const videoWorker = post => {
     r.late = Math.min(300000, r.mean + 2 * r.off);
     r.common = !!(flags & 4);
     if (r.dead) return;
-    if (r.waiting && !key) {
-      r.dropped++;
+    const timestamp = r.last = Math.max(r.last + 1, stamp - r.first);
+    r.coded.push({name, key, data, timestamp, arrived: n});
+    const [old] = r.coded;
+    if (n - Math.max(old.arrived, old.timestamp + r.first + r.delay) > 1000000) { // The decoder is over a second behind.
+      r.dropped += r.coded.splice(0).length;
+      endDecoder(r);
       return need(r);
     }
-    try {
-      if (key) {
-        const [codec, [codedWidth, codedHeight], set] = describe(name, data), size = set || `${codedWidth}x${codedHeight}`;
-        if (!r.decoder || r.codec !== codec || size !== r.size) {
-          endDecoder(r);
-          const decoder = r.decoder = new VideoDecoder({output: f => shown(r, f), error() {
-            if (r.decoder !== decoder) return;
-            r.decoder = null;
-            need(r);
-          }});
-          // Hardware decoders refuse a stream whose dimensions are missing.
-          decoder.configure({codec, optimizeForLatency: true, ...codedWidth && codedHeight ? {codedWidth, codedHeight} : {}});
-          r.codec = codec;
-          r.size = size;
+    feed(r);
+  };
+  // Keep frames compressed until they are close to display. A long playout delay would otherwise fill memory with
+  // decoded pictures. An H.264 decoder may hold up to 16 of them, so one with nothing left to do gets more.
+  const feed = r => {
+    while (r.coded.length && (r.queue.length + r.began.size < 12 || !r.queue.length && !r.decoder?.decodeQueueSize && r.began.size < 24)) {
+      const {name, key, data, timestamp, arrived} = r.coded.shift();
+      if (r.waiting && !key) {
+        r.dropped++;
+        need(r);
+        continue;
+      }
+      try {
+        if (key) {
+          const [codec, [codedWidth, codedHeight], set] = describe(name, data), size = set || `${codedWidth}x${codedHeight}`;
+          if (!r.decoder || r.codec !== codec || size !== r.size) {
+            endDecoder(r);
+            const decoder = r.decoder = new VideoDecoder({output: f => shown(r, f), error() {
+              if (r.decoder !== decoder) return;
+              endDecoder(r);
+              need(r);
+            }});
+            // Hardware decoders refuse a stream whose dimensions are missing.
+            decoder.configure({codec, optimizeForLatency: true, ...codedWidth && codedHeight ? {codedWidth, codedHeight} : {}});
+            r.codec = codec;
+            r.size = size;
+          }
+          r.waiting = false;
+          r.keys++;
         }
-        r.waiting = false;
-        r.keys++;
-      }
-      if (r.decoder.decodeQueueSize > 30) {
+        r.began.set(timestamp, [arrived, clock()]);
+        r.decoder.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp, data}));
+      } catch (e) {
         endDecoder(r);
-        return need(r);
+        need(r);
       }
-      const timestamp = r.last = Math.max(r.last + 1, stamp - r.first);
-      if (r.began.size > 60) r.began.clear();
-      r.began.set(timestamp, n);
-      r.decoder.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp, data}));
-    } catch (e) {
-      endDecoder(r);
-      need(r);
     }
   };
   // Schedule frames using network delay and jitter, or synchronize them with audio when available.
   const shown = (r, frame) => {
-    const n = clock(), began = r.began.get(frame.timestamp);
-    r.began.delete(frame.timestamp);
+    const n = clock(), [arrived, began] = r.began.get(frame.timestamp) || [n, n];
+    // Some frames, such as VP8 reference frames, never leave the decoder.
+    for (const t of r.began.keys()) if (t <= frame.timestamp) r.began.delete(t);
     if (r.dead || r.over) return frame.close();
     r.decoded++;
-    if (began) r.spent += (n - began) / 1000;
+    r.spent += (n - began) / 1000;
     let delay = r.base + Math.max(r.late, r.least * 1000);
     r.alone += Math.max(-3000, Math.min(15000, delay - r.alone));
     if (r.common && r.sound !== null && r.sound > delay) delay = Math.min(r.sound, delay + 1000000);
     r.delay += Math.max(-3000, Math.min(15000, delay - r.delay));
     r.w = frame.displayWidth;
     r.h = frame.displayHeight;
-    r.queue.push([frame, frame.timestamp + r.first + r.delay, began || n]);
-    if (r.queue.length > 12) {
-      r.queue.shift()[0].close();
-      r.dropped++;
-    }
+    r.queue.push([frame, frame.timestamp + r.first + r.delay, arrived]);
     show(r);
   };
   const show = r => {
     if (r.timer) return;
     while (r.queue.length) {
-      const [frame, due, began] = r.queue[0], left = (due - clock()) / 1000;
+      const [frame, due, arrived] = r.queue[0], left = (due - clock()) / 1000;
       if (left > 3) {
         r.timer = setTimeout(() => {
           r.timer = 0;
@@ -306,11 +316,12 @@ const videoWorker = post => {
         break;
       }
       r.queue.shift();
-      r.waited += (clock() - began) / 1000;
+      r.waited += (clock() - arrived) / 1000;
       r.emitted++;
       if (r.writer) r.writer.write(frame).catch(() => dead(r));
       else post({is: 'frame', t: r.t, frame}, [frame]);
     }
+    feed(r);
     const n = clock();
     if (n - r.lastStatsReport < 250000) return;
     r.lastStatsReport = n;
@@ -321,6 +332,7 @@ const videoWorker = post => {
   const dead = r => {
     r.dead = true;
     endDecoder(r);
+    r.coded = [];
     r.queue.splice(0).forEach(([f]) => f.close());
   };
 
@@ -412,7 +424,7 @@ const videoWorker = post => {
         // Keep the stream alive explicitly. The writer alone cannot prevent collection, which would hide the track's
         // end event.
         const one = {t: m.t, writer: writer || r && r.writer, writable: writable || r && r.writable, decoder: null, codec: '', size: '', waiting: true, lastKeyframeRequest: 0, first: null, base: 0, low: 0, turn: 0, late: 0, mean: 0, off: 0, least: 0,
-          last: 0, delay: 0, alone: 0, common: false, sound: null, began: new Map(), queue: [], timer: 0, lastStatsReport: 0, dead: false, over: false, decoded: 0, dropped: 0, keys: 0,
+          last: 0, delay: 0, alone: 0, common: false, sound: null, coded: [], began: new Map(), queue: [], timer: 0, lastStatsReport: 0, dead: false, over: false, decoded: 0, dropped: 0, keys: 0,
           spent: 0, waited: 0, emitted: 0, w: 0, h: 0, received: 0, bytes: 0};
         gets.set(m.t, one);
         if (writer) writer.closed.catch(() => {}).then(() => dead(one));
@@ -431,6 +443,7 @@ const videoWorker = post => {
         if (!r) break;
         r.waiting = true;
         endDecoder(r);
+        r.coded = [];
         r.queue.splice(0).forEach(([f]) => f.close());
         break;
       case 'drop':
@@ -670,10 +683,15 @@ const GESTURES = ['pointerup', 'touchend', 'click', 'keydown'];
 const wake = () => {
   if (context && sounds && context.state !== 'running') context.resume().catch(() => {});
 };
+// A stopped context stops its clock too. Compare the clocks again after any change.
+const changed = () => {
+  for (const s of sends.values()) s.delay = null;
+  wake();
+};
 const sound = () => {
   if (context) return context;
   context = new kit.AudioContext({sampleRate: RATE, latencyHint: 'interactive'});
-  context.addEventListener('statechange', wake);
+  context.addEventListener('statechange', changed);
   for (let i = 0; i < GESTURES.length; i++) g.addEventListener(GESTURES[i], wake, true);
   return context;
 };
@@ -684,7 +702,7 @@ const noise = by => {
   else context.suspend().catch(() => {});
 };
 const WORKLET = `registerProcessor('nepantla-capture',class extends AudioWorkletProcessor{constructor(){super();this.n=0;this.on=true;this.b=new Float32Array(1920);this.port.onmessage=()=>{this.on=false}}
-process([i]){const l=i[0],r=i[1]||l;for(let k=0;k<128;k++){this.b[this.n]=l?l[k]:0;this.b[960+this.n]=r?r[k]:0;if(++this.n===960){this.port.postMessage([this.b,i.length>1],[this.b.buffer]);this.b=new Float32Array(1920);this.n=0}}return this.on}})`;
+process([i]){const l=i[0],r=i[1]||l;for(let k=0;k<128;k++){this.b[this.n]=l?l[k]:0;this.b[960+this.n]=r?r[k]:0;if(++this.n===960){this.port.postMessage([this.b,i.length>1,(currentFrame+k+1)/sampleRate],[this.b.buffer]);this.b=new Float32Array(1920);this.n=0}}return this.on}})`;
 const loadCaptureWorklet = () => {
   if (module) return module;
   const c = sound();
@@ -695,25 +713,38 @@ const loadCaptureWorklet = () => {
 };
 const listen = s => {
   const c = sound(), {track} = s, input = s.input = c.createMediaStreamSource(new kit.Media([track]));
+  s.delay = null;
   loadCaptureWorklet().then(() => {
     if (s.input !== input) return;
     const node = s.node = new AudioWorkletNode(c, 'nepantla-capture', {numberOfInputs: 1, numberOfOutputs: 1, channelCount: 2, channelCountMode: 'clamped-max'});
-    node.port.onmessage = ({data: [b, two]}) => block(s, b.subarray(0, BLOCK), b.subarray(BLOCK), two);
+    node.port.onmessage = ({data: [b, two, end]}) => block(s, b.subarray(0, BLOCK), b.subarray(BLOCK), two, end);
     input.connect(node).connect(c.destination);
   }, () => {
     if (s.input !== input) return;
     const node = s.node = c.createScriptProcessor(2048, 2, 1);
-    let b = new Float32Array(2 * BLOCK), n = 0;
+    let b = new Float32Array(2 * BLOCK), n = 0, start = c.currentTime, least = 0, since = start;
     node.onaudioprocess = ({inputBuffer: i}) => {
-      const l = i.getChannelData(0), r = i.numberOfChannels > 1 ? i.getChannelData(1) : l;
+      const l = i.getChannelData(0), r = i.numberOfChannels > 1 ? i.getChannelData(1) : l, size = l.length / RATE, now = c.currentTime;
+      // The engine does not say when this buffer began. After a wait the last event is on time, so correct `start` once a second
+      // by the smallest delay.
+      if (now - since > 1) {
+        start += least;
+        since = now;
+        least = Infinity;
+      }
+      const late = now - start - size;
+      least = Math.min(least, late);
+      // The engine has only two buffers and reuses this one after `size` seconds. Silence what it has already overwritten.
+      const gone = (late - size) * RATE;
       for (let k = 0; k < l.length; k++) {
-        b[n] = l[k];
-        b[BLOCK + n] = r[k];
+        b[n] = k < gone ? 0 : l[k];
+        b[BLOCK + n] = k < gone ? 0 : r[k];
         if (++n < BLOCK) continue;
-        block(s, b.subarray(0, BLOCK), b.subarray(BLOCK), true);
+        block(s, b.subarray(0, BLOCK), b.subarray(BLOCK), true, start + (k + 1) / RATE);
         b = new Float32Array(2 * BLOCK);
         n = 0;
       }
+      start += size;
     };
     input.connect(node).connect(c.destination);
   });
@@ -724,8 +755,10 @@ const deafen = s => {
   if (input) input.disconnect();
   if (!node) return;
   node.disconnect();
-  if (node.port) node.port.postMessage(0);
-  else node.onaudioprocess = null;
+  if (node.port) {
+    node.port.onmessage = null;
+    node.port.postMessage(0);
+  } else node.onaudioprocess = null;
 };
 const parameter = (codec, name) => {
   const m = new RegExp(`(?:^|;)\\s*${name}=(\\d+)`, 'i').exec(codec && codec.sdpFmtpLine || '');
@@ -790,12 +823,33 @@ const closing = s => {
   s.stamps.clear();
   if (encoder && encoder.state !== 'closed') encoder.close();
 };
-const block = (s, l, r, two) => {
+// The page may get to a block long after `end`, its last sample's place in the context's clock. Date it by that clock, not by
+// its arrival.
+const block = (s, l, r, two, end) => {
   if (s.over) return;
-  const t = s.frames / RATE * 1000000, d = clock() - t, e = s.encodings[0], {codec} = s, on = isOn(s.track);
+  const t = s.frames / RATE * 1000000, time = clock() - (context.currentTime - end) * 1000000, e = s.encodings[0], {codec} = s, on = isOn(s.track);
   s.frames += BLOCK;
-  s.delay = s.delay === null || d < s.delay || d - s.delay > 200000 ? d : s.delay + (d - s.delay) / 500;
-  const stamp = Math.round(t + s.delay), name = nameOf(codec), mono = !s.two || name !== 'OPUS';
+  if (s.delay === null) {
+    s.delay = Math.round(time - t);
+    s.least = Infinity;
+    s.looks = s.ahead = 0;
+  }
+  // Date each block exactly 20 ms after the previous one: a remote receiver takes any other step for lost or late audio. Follow
+  // the page's clock in whole blocks. Leave time out if the context falls behind, and leave a block out if it gets ahead. A late
+  // measurement only adds to the difference, so use the smallest one in 5 seconds.
+  s.least = Math.min(s.least, time - t - s.delay);
+  if (++s.looks === 250) {
+    if (Math.abs(s.least) > 30000) {
+      s.ahead = Math.round(-s.least / 20000);
+      s.delay -= s.ahead * 20000;
+    }
+    s.least = Infinity;
+    s.looks = 0;
+  }
+  if (s.ahead > 0) return s.ahead--;
+  // After a long stop of the page, such as a dialog, skip what is over 2 seconds old.
+  if (context.currentTime - end > 2) return;
+  const stamp = t + s.delay, name = nameOf(codec), mono = !s.two || name !== 'OPUS';
   if (!e.active || !codec) return;
   const data = mono ? new Float32Array(BLOCK) : new Float32Array(2 * BLOCK);
   let sum = 0;
@@ -841,12 +895,17 @@ const length = (name, b) => { // Measured in frames at 48 kHz.
 const micro = frames => frames / RATE * 1000000;
 const here = () => Math.round(context.currentTime * RATE);
 const arrive = (r, body) => {
-  const v = new DataView(body.buffer, body.byteOffset), stamp = v.getUint32(0, true) + v.getUint32(4, true) * TWO32, flags = v.getUint32(8, true);
+  const v = new DataView(body.buffer, body.byteOffset), at = v.getUint32(0, true) + v.getUint32(4, true) * TWO32, common = !!(v.getUint32(8, true) & 4);
   const name = payload(r, v.getUint32(12, true)), data = body.slice(HEAD_IN), level = v.getUint32(20, true), n = perf.now();
-  r.source = {source: v.getUint32(16, true), level, stamp, at: perf.timeOrigin + n};
+  r.source = {source: v.getUint32(16, true), level, stamp: at, at: perf.timeOrigin + n};
   r.received++;
   if (name !== 'OPUS' && name !== 'PCMU' && name !== 'PCMA' || !data.length || context.state !== 'running') return;
-  const now = here(), transit = now - stamp / 1000000 * RATE;
+  // The sender's reports adjust the clock of `at`, the first one by a lot. That is neither lost nor late audio: move `skew` and
+  // carry on from the last block.
+  const last = r.wait.at(-1), step = at - r.skew - (last ? last.stamp + micro(last.frames) : r.next);
+  if (r.next !== null && Math.abs(step) < (common === r.common ? 10000 : 2000000)) r.skew += step;
+  r.common = common;
+  const now = here(), stamp = at - r.skew, transit = now - stamp / 1000000 * RATE;
   if (r.next !== null && Math.abs(stamp - r.next) > 2000000) reset(r);
   if (r.base === null) {
     r.base = r.low = transit;
@@ -860,7 +919,6 @@ const arrive = (r, body) => {
   r.low = Math.min(r.low, transit);
   r.base = Math.min(r.base, transit);
   r.late = Math.max(r.late * 0.995, Math.min(FULL, transit - r.base));
-  r.common = !!(flags & 4);
   if (r.next !== null && stamp < r.next - 1000) {
     r.tardy++;
     return;
@@ -872,20 +930,34 @@ const arrive = (r, body) => {
   drain(r);
 };
 const reset = r => {
-  r.next = r.base = null;
+  r.next = r.base = r.check = null;
   r.wait = [];
   r.order = [];
   r.dry = true;
   if (r.decoder) r.decoder.reset();
   r.set = false;
 };
-const drain = r => {
+const drain = (r, checked = false) => {
   if (r.over || !context) return;
   for (;;) {
     const p = r.wait[0], left = r.at + r.ahead - here();
     if (!p) {
       // Fade the previous audio block to avoid a click when the next block is late.
       if (!r.dry && r.next !== null && left < WAKE && !r.ahead) {
+        // After a busy spell the next packet may already be on its way to the page. Check once more with
+        // half a block still to play. A real packet advances the queue and cancels this check.
+        if (!checked && !r.hidden && left > BLOCK / 2) {
+          const at = r.at;
+          if (r.check !== at) {
+            r.check = at;
+            after(() => {
+              if (r.check !== at) return;
+              r.check = null;
+              if (r.at === at) drain(r, true);
+            }, (left - BLOCK / 2) * 1000 / RATE);
+          }
+          return;
+        }
         if (r.hidden < 3 * BLOCK) {
           r.extra += BLOCK;
           lay(r, fake(r, BLOCK), true);
@@ -985,12 +1057,13 @@ const fake = (r, n) => {
   return out;
 };
 const lay = (r, pcm, hidden) => {
-  const now = here(), size = pcm[0].length;
+  const now = here();
+  let size = pcm[0].length;
   const least = Math.max(r.target || 0, 0) * RATE / 1000;
   let goal = Math.min(FULL, Math.max(r.late + 2 * WAKE, 3 * BLOCK, least));
   if (r.common && r.picture !== null) {
     // Delay audio by up to 200 ms to keep it in sync with video.
-    const slow = (r.picture - (clock() - micro(now) + micro(r.base))) / 1000000 * RATE;
+    const slow = (r.picture + r.skew - (clock() - micro(now) + micro(r.base))) / 1000000 * RATE;
     goal = Math.max(goal, Math.min(slow, goal + RATE / 5));
   }
   if (r.at < now + 64) {
@@ -1017,8 +1090,15 @@ const lay = (r, pcm, hidden) => {
       r.skipped += size;
       return;
     }
+    const cut = off > RATE / 8 ? period(pcm, off > FULL / 2 ? 0.5 : 0.9) : 0;
+    if (cut) {
+      pcm = shorten(pcm, cut);
+      size -= cut;
+      r.hold -= cut;
+      r.skipped += cut;
+    }
     // Limit normal speed adjustments to 0.5%. Allow up to 2% for larger timing errors.
-    const most = Math.abs(off) > RATE / 8 ? 0.02 : 0.005;
+    const most = Math.abs(off) > RATE / 8 && !cut ? 0.02 : 0.005;
     r.speed = Math.abs(off) < 96 ? 1 + off / RATE / 4 : 1 + Math.max(-most, Math.min(most, off / RATE / 2));
   }
   if (r.fade || r.hidden && !hidden) {
@@ -1053,15 +1133,48 @@ const lay = (r, pcm, hidden) => {
   r.energy += sum / RATE;
   r.jitterBufferDelay += (r.at - now) / RATE * n;
   if (!hidden && r.common && ++r.syncBlockCount % 10 === 0) {
-    const by = clock() + micro(r.at - now) - r.placed;
+    const by = clock() + micro(r.at - now) - r.placed - r.skew;
     for (const [t, x] of gets) if (x.kind === 'video' && x.pc === r.pc) toVideoWorker({do: 'sound', t, by});
   }
   r.at += n;
 };
-const quiet = ([x]) => {
+const quiet = pcm => pcm.every(x => {
   let sum = 0;
   for (let i = 0; i < x.length; i += 4) sum += x[i] * x[i];
   return sum / (x.length / 4) < 0.0001;
+});
+// Find the shift, up to half a block, at which the channels together best repeat themselves. Return 0 if they never repeat
+// closely enough.
+const period = ([left, right], least) => {
+  const half = left.length >> 1, all = right === left ? [left] : [left, right];
+  let best = least, found = 0;
+  for (let by = 120; by <= half; by++) {
+    let both = 0, one = 0, two = 0;
+    for (const x of all) {
+      for (let i = 0; i < half; i += 4) {
+        const a = x[i], b = x[i + by];
+        both += a * b;
+        one += a * a;
+        two += b * b;
+      }
+    }
+    const match = both / Math.sqrt(one * two);
+    if (match > best) {
+      best = match;
+      found = by;
+    }
+  }
+  return found;
+};
+// Play a block sooner without changing its pitch by removing whole periods with a crossfade.
+const shorten = (pcm, by) => {
+  const cut = x => {
+    const out = x.slice(by);
+    for (let i = 0; i < by; i++) out[i] = (x[i] * (by - i) + out[i] * i) / by;
+    return out;
+  };
+  const left = cut(pcm[0]);
+  return [left, pcm[1] === pcm[0] ? left : cut(pcm[1])];
 };
 // Keep the last three samples so four-point interpolation can span block boundaries.
 const stretch = (r, pcm) => {
@@ -1170,7 +1283,7 @@ const real = {
     if (side === 'send') {
       const {kind, track} = T.sender;
       const s = {t, kind, track, codec: null, encodings: [], over: false, counts: [], copy: false, player: null, rates: [], input: null, node: null, encoder: null, config: '', two: false,
-        stamps: new Map(), frames: 0, delay: null, bps: null, level: 0, energy: 0, packets: 0};
+        stamps: new Map(), frames: 0, delay: null, least: 0, looks: 0, ahead: 0, bps: null, level: 0, energy: 0, packets: 0};
       copy(s, T);
       sends.set(t, s);
       watch(track, s);
@@ -1185,7 +1298,7 @@ const real = {
     }
     const {receiver: R} = T, {kind, target} = R;
     const r = {pc: T.P.id, t, kind, target, codecs: () => codecs(T), over: false, names: null, sink: R.sink, seen: null, times: [], source: null, received: 0, picture: null, common: false, wait: [], order: [], ahead: 0,
-      extra: 0, next: null, base: null, low: 0, turn: 0, late: 0, at: 0, dry: true, fade: false, hidden: 0, past: null, phase: 0, speed: 1, tail: null,
+      extra: 0, next: null, check: null, skew: 0, base: null, low: 0, turn: 0, late: 0, at: 0, dry: true, fade: false, hidden: 0, past: null, phase: 0, speed: 1, tail: null,
       hold: 0, placed: 0, syncBlockCount: 0, nodes: new Set(), decoder: null, set: false, held: 0, level: 0, energy: 0, concealed: 0, total: 0, tardy: 0, skipped: 0, breaks: 0, jitterBufferDelay: 0};
     track(R);
     r.sink = R.sink;
@@ -1330,7 +1443,7 @@ const real = {
     for (let i = 0; i < pool.length; i++) pool[i].track.stop();
     pool.length = 0;
     if (!context) return;
-    context.removeEventListener('statechange', wake);
+    context.removeEventListener('statechange', changed);
     for (let i = 0; i < GESTURES.length; i++) g.removeEventListener(GESTURES[i], wake, true);
     context.close().catch(() => {});
     context = module = null;

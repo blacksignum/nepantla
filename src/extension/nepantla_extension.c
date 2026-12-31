@@ -5,12 +5,14 @@
 #include <ctype.h>
 #include <errno.h>
 #include <execinfo.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -131,6 +133,8 @@ extern WebKitFrame *webkit_web_page_get_main_frame(WebKitWebPage *);
 extern const char *webkit_web_page_get_uri(WebKitWebPage *);
 extern uint64_t webkit_web_page_get_id(WebKitWebPage *);
 extern void webkit_web_page_send_message_to_view(WebKitWebPage *, WebKitUserMessage *, void *, void *, void *);
+extern void webkit_web_process_extension_send_message_to_context(WebKitWebProcessExtension *, WebKitUserMessage *, void *, void *, void *);
+extern WebKitUserMessage *webkit_user_message_new_with_fd_list(const char *, GVariant *, GUnixFDList *);
 
 enum { TOKEN = 32, MAX_FRAME = 64 * 1024 * 1024, JSC_UINT8 = 5 };
 enum { OP_CALL = 1, OP_GONE = 3, OP_RESULT = 4, OP_NAV = 5, OP_PORT = 128, OP_LISTEN = 129 };
@@ -240,7 +244,7 @@ static const char cookies_source[] = {
 #embed "cookies.js" suffix(, 0)
 };
 
-static const char news_key[] = "nepantla-news";
+static const char news_key[] = "nepantla-news", record_key[] = "nepantla-record";
 static const char news_source[] = "(seen => { try { indexedDB.databases().then(seen, seen); } catch (e) { seen(); } })";
 enum { NEWS_MS = 1000 };
 
@@ -1338,6 +1342,48 @@ static JSCValue *apart(WebKitFrame *frame, const char *source, JSCValue *value, 
     return r;
 }
 
+static struct record {
+    uint32_t *answered;
+    int open;
+    struct record *next;
+} *records;
+
+static void record_ends(void *data)
+{
+    struct record *r = data, **at = &records;
+    while (*at != r) at = &(*at)->next;
+    *at = r->next;
+    munmap(r->answered, sizeof *r->answered);
+    close(r->open);
+    free(r);
+}
+
+/// Shares with the worker the number of the last script this page answered; the pipe closes when the page or its process ends.
+static void record_starts(WebKitWebProcessExtension *extension, WebKitWebPage *page)
+{
+    int ends[2], file = memfd_create(record_key, MFD_CLOEXEC);
+    struct record *r = calloc(1, sizeof *r);
+    void *shared = r && file >= 0 && ftruncate(file, sizeof *r->answered) == 0
+                       ? mmap(NULL, sizeof *r->answered, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0)
+                       : MAP_FAILED;
+    if (shared == MAP_FAILED || pipe2(ends, O_CLOEXEC) != 0) {
+        if (shared != MAP_FAILED) munmap(shared, sizeof *r->answered);
+        if (file >= 0) close(file);
+        free(r);
+        return;
+    }
+    *r = (struct record){shared, ends[1], records};
+    records = r;
+    g_object_set_data_full(page, record_key, r, record_ends);
+    GUnixFDList *list = g_unix_fd_list_new();
+    if (g_unix_fd_list_append(list, file, NULL) == 0 && g_unix_fd_list_append(list, ends[0], NULL) == 1)
+        webkit_web_process_extension_send_message_to_context(
+            extension, webkit_user_message_new_with_fd_list(record_key, g_variant_new("t", webkit_web_page_get_id(page)), list), NULL, NULL, NULL);
+    g_object_unref(list);
+    close(file);
+    close(ends[0]);
+}
+
 static int evaluate(WebKitWebPage *page, const char *token, uint32_t id, int replace, const char *script)
 {
     WebKitFrame *frame = webkit_web_page_get_main_frame(page);
@@ -1370,6 +1416,8 @@ static int evaluate(WebKitWebPage *page, const char *token, uint32_t id, int rep
         uint32_t head[2] = {id, bytes != NULL};
         if (n > MAX_FRAME - sizeof head) p = NULL, n = 0, head[1] = 0;
         sent = post(token, OP_RESULT, 0, head, sizeof head, p, n) != NULL;
+        struct record *r = sent ? g_object_get_data(page, record_key) : NULL;
+        if (r) __atomic_store_n(r->answered, id, __ATOMIC_RELEASE);
     }
     if (bytes) g_bytes_unref(bytes);
     if (value) g_object_unref(value);
@@ -1993,7 +2041,8 @@ static int message(WebKitWebPage *page, WebKitUserMessage *m, void *data)
 
 static void page_created(WebKitWebProcessExtension *extension, WebKitWebPage *page, void *data)
 {
-    (void)extension, (void)data;
+    (void)data;
+    record_starts(extension, page);
     if (traffic & MEDIA) traffic = (traffic & ~(uint32_t)MEDIA) | ABOUT_MEDIA;
     keep_third(page, traffic);
     g_signal_connect_data(page, "user-message-received", (GCallback)message, NULL, NULL, 0);
@@ -2015,6 +2064,7 @@ static void aborted(int s)
 {
     char text[96], name[17] = "";
     void *at[48];
+    for (struct record *r = records; r; r = r->next) close(r->open); // the system may take long to write the core
     prctl(PR_GET_NAME, name);
     int n = snprintf(text, sizeof text, "nepantla-extension: abort in %s, thread %s\n", getpid() == gettid() ? "main" : "another", name);
     if (n > 0 && write(STDERR_FILENO, text, (size_t)n) == n) backtrace_symbols_fd(at, backtrace(at, 48), STDERR_FILENO);

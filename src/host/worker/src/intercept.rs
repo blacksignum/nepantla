@@ -338,7 +338,7 @@ fn moved(r: &Request, status: u32, to: Option<&str>) {
     match r.head.purpose() {
         _ if r.worker => sw::sent_on(&r.url, r.head, status, to),
         None => sw::passed_on(&r.url, status, to),
-        Some(_) if r.flags & MAIN == 0 => sw::turns(&r.url, &r.who, r.flags & NO_NETWORK, status, to),
+        Some(_) if r.flags & MAIN == 0 => sw::turns(&r.url, &r.who, status, to),
         _ => {}
     }
 }
@@ -385,6 +385,10 @@ fn aborted(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::ConnectionAborted
 }
 
+fn can_repeat(method: &str, length: Length) -> bool {
+    length == Length::None && matches!(method, "GET" | "HEAD" | "OPTIONS")
+}
+
 impl Talk {
     fn next(&mut self) -> bool {
         let Ok(Some(head)) = self.client.head(None) else { return false };
@@ -405,7 +409,8 @@ impl Talk {
         let url = format!("{scheme}://{named}{target}");
         let preflight = method == "OPTIONS" && head.get("Access-Control-Request-Method").is_some();
         let marked = matches!(head.origin(&method), Origin::Page(..) | Origin::Old);
-        let turned = if preflight && !marked { sw::turned(&url).or_else(|| sw::asker(&head, &url)) } else { None };
+        let turn = || sw::turned(&url).map(|who| if supply::view_offline(who.view) { (who, NO_NETWORK) } else { (who, 0) });
+        let turned = if preflight && !marked { turn().or_else(|| sw::asker(&head, &url)) } else { None };
         let source = match &turned {
             Some(_) => Some(Source::Preflight),
             None => (!marked).then(|| sw::source(&head, &method, &url, upgrade)),
@@ -441,9 +446,9 @@ impl Talk {
         };
         let third = if marked { flags & THIRD_PARTY != 0 } else { foreign(&head, &url) };
         let mut r = Request { head: &head, method, url, who: who.unwrap_or_default(), flags, upgrade, worker, third, mode: Mode::Usual };
-        supply::settle(&r.url);
+        supply::settle(r.who.view, &r.url);
         if silent {
-            supply::note(&r.url, |f| f.silent = true);
+            supply::note(r.who.view, &r.url, |f| f.silent = true);
         }
         if theirs && self.lent {
             self.server = None;
@@ -461,10 +466,12 @@ impl Talk {
                 return self.refuse(&r, -1, "net::ERR_CACHE_MISS");
             }
         }
-        if r.who.asks && !upgrade && flags & REDIRECTED == 0 {
+        let app_only = flags & MAIN != 0 && supply::take_app_only(r.who.view, &r.url);
+        if (r.who.asks || app_only) && !upgrade && flags & REDIRECTED == 0 {
             match supply::request(&r.who, &r.url, &r.method, &shown(&head), flags & MAIN != 0, Some(self.client.fd)) {
                 Outcome::Given(g) => return self.client.body(head.length(Length::None), None, None).is_ok() && self.write(&r, g).is_ok(),
                 Outcome::Failed(code, name) => return self.refuse(&r, code, name),
+                Outcome::Nothing if app_only => return self.refuse(&r, -1, "net::ERR_FAILED"),
                 Outcome::Nothing => {}
             }
         }
@@ -509,9 +516,9 @@ impl Talk {
 
     fn refuse(&self, r: &Request, code: i32, name: &'static str) -> bool {
         if r.worker {
-            supply::note(&r.url, |f| f.silent = true);
+            supply::note(r.who.view, &r.url, |f| f.silent = true);
         } else {
-            supply::note(&r.url, |f| f.failure = Some((code, name)));
+            supply::note(r.who.view, &r.url, |f| f.failure = Some((code, name)));
         }
         let _ = self.client.give(REFUSAL);
         false
@@ -547,7 +554,7 @@ impl Talk {
         }
         out += if cached && !no_store { "Cache-Control: no-store\r\n" } else { "" };
         out += "Client-Via: shouldInterceptRequest\r\n";
-        supply::note(&r.url, |f| {
+        supply::note(r.who.view, &r.url, |f| {
             f.phrase = Some(g.phrase.clone());
             f.own = true;
             f.added = added;
@@ -597,17 +604,17 @@ impl Talk {
                 self.client.give(&chunk)?;
             }
             if let Some(e) = broken.take() {
-                return self.cut(r, e);
+                return self.cut(r, &g, e);
             }
             piece = match g.body.next(watch) {
                 Ok(None) if more && size.is_some_and(|size| read < size) => {
                     let next = if read > from { self.following(r, read) } else { None };
-                    let Some(next) = next else { return self.cut(r, io::ErrorKind::UnexpectedEof.into()) };
+                    let Some(next) = next else { return self.cut(r, &g, io::ErrorKind::UnexpectedEof.into()) };
                     (from, g.body) = (read, next.body);
                     Some(Vec::new())
                 }
                 Ok(b) => b,
-                Err(e) => return self.cut(r, e),
+                Err(e) => return self.cut(r, &g, e),
             };
             read += piece.as_ref().map_or(0, |b| b.len() as u64);
         }
@@ -625,9 +632,14 @@ impl Talk {
         }
     }
 
-    fn cut(&self, r: &Request, e: io::Error) -> io::Result<()> {
+    fn cut(&self, r: &Request, g: &Given, e: io::Error) -> io::Result<()> {
         if !aborted(&e) && !r.worker {
-            supply::note(&r.url, |f| f.failure = Some((-1, "net::ERR_FAILED")));
+            let document = r.flags & MAIN != 0 && r.method == "GET" && r.head.get("Range").is_none()
+                && g.status == 200 && g.mime.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"));
+            if document && e.kind() == io::ErrorKind::UnexpectedEof {
+                supply::interrupted(r.who.view, &r.url);
+            }
+            supply::note(r.who.view, &r.url, |f| f.failure = Some((-1, "net::ERR_FAILED")));
             log!("intercept: the app's content ended early: {e}");
         }
         Err(e)
@@ -733,7 +745,7 @@ impl Talk {
             if left(client) {
                 return Err(BROKEN);
             }
-            if supply::fact(&r.url).is_some_and(|f| f.dropped) {
+            if supply::fact(r.who.view, &r.url).is_some_and(|f| f.dropped) {
                 return Err(Trouble::Server(-11, "net::ERR_SSL_PROTOCOL_ERROR"));
             }
             return Err(match e.kind::<gio::IOErrorEnum>() {
@@ -772,7 +784,7 @@ impl Talk {
             if self.shown.is_some_and(|e| e != identity::era()) {
                 return Err(BROKEN);
             }
-            let again = self.used && !body && length == Length::None;
+            let again = self.used && !body && can_repeat(&r.method, length);
             let Some(server) = &mut self.server else { return Err(RESET) };
             let first = !std::mem::replace(&mut self.used, true);
             let given = server.give(&r.mode.out(r.head, r.third.then_some("cookie")));
@@ -807,7 +819,7 @@ impl Talk {
                 learn(&self.host, rule);
             }
             if status >= 400 {
-                supply::note(&r.url, |f| f.phrase = Some(phrase));
+                supply::note(r.who.view, &r.url, |f| f.phrase = Some(phrase));
             }
             moved(r, status, answer.get("Location"));
             let kept = sw::stored(&r.url, &r.method, r.worker, r.head, &answer);
@@ -946,7 +958,7 @@ fn trusts(view: u32, url: &str, host: &str, c: &gio::TlsCertificate, errors: gio
     if allowed {
         trust(host, bytes);
     } else {
-        supply::note(url, |f| f.dropped = true);
+        supply::note(view, url, |f| f.dropped = true);
     }
     allowed
 }
@@ -982,5 +994,17 @@ pub fn serve(client: OwnedFd, host: String, port: u16, clear: bool) {
     if let Err(e) = made {
         net::LIVE.fetch_sub(1, Ordering::SeqCst);
         log!("intercept: {e}");
+    }
+}
+
+#[test]
+fn retries_only_safe_requests_without_a_body() {
+    for method in ["GET", "HEAD", "OPTIONS"] {
+        assert!(can_repeat(method, Length::None));
+        assert!(!can_repeat(method, Length::Chunked));
+        assert!(!can_repeat(method, Length::Exact(3)));
+    }
+    for method in ["POST", "PATCH", "DELETE", "PUT", "CUSTOM"] {
+        assert!(!can_repeat(method, Length::None), "{method}");
     }
 }

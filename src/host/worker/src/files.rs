@@ -138,13 +138,13 @@ fn keep(new: Kept, fixed: bool) {
 
 fn ready(who: &Who, uri: &str, main: bool) -> bool {
     let fail = |code, name| {
-        supply::note(uri, |f| f.failure = Some((code, name)));
+        supply::note(who.view, uri, |f| f.failure = Some((code, name)));
         false
     };
     if main && supply::shown(who.view, uri) {
         return true;
     }
-    supply::settle(uri);
+    supply::settle(who.view, uri);
     let path = place(uri);
     let fixed = path.as_ref().is_some_and(|p| p.starts_with(FIXED));
     if fixed && path.as_ref().is_some_and(|p| shelf().fixed.contains(p) && p.exists()) {
